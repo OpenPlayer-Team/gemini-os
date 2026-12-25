@@ -1,7 +1,7 @@
 # GEMINI-OS roadmap
 
 ## 0.1 — Bare-metal x86_64 foundation
-- [x] Rust `no_std` / `no_main` kernel entry point
+- [x] Rust \`no_std\` / \`no_main\` kernel entry point
 - [x] x86_64 linker script and target configuration
 - [x] Early COM1 serial output and panic marker
 - [x] GitHub Actions formatting, check, build and ELF inspection
@@ -12,16 +12,18 @@
 - [x] Higher-half ELF load segments
 - [x] Pin Limine binary distribution and verify its SHA-256 digest
 - [x] Hybrid BIOS/UEFI ISO build script
-- [ ] ISO build verified by GitHub Actions
-- [ ] BIOS boot verified in QEMU with serial output
+- [x] ISO build verified by GitHub Actions
+- [x] BIOS boot verified in QEMU with serial output
 - [ ] UEFI boot verified in QEMU
 - [ ] Boot verified in VirtualBox (BIOS and UEFI)
 
 ## 0.3 — CPU, memory and graphics
-- [ ] Limine memory map request and response parsing
+- [x] Limine memory map request and response parsing
+- [x] HHDM request and offset reporting
+- [x] Framebuffer request and response validation
 - [ ] Physical page-frame allocator
-- [ ] HHDM request and virtual-to-physical helpers
-- [ ] Framebuffer request and basic graphics console
+- [ ] HHDM virtual-to-physical helpers
+- [ ] Framebuffer drawing primitives and graphics console
 - [ ] GDT, IDT and exception diagnostics
 
 ## 0.4 — Interactive terminal

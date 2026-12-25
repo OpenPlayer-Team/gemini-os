@@ -23,9 +23,23 @@ SECTIONS
         *(.rodata .rodata.*)
     } :rodata
 
+    .limine_requests_start : ALIGN(8)
+    {
+        KEEP(*(.limine_requests_start))
+    } :rodata
+
+    .limine_requests : ALIGN(8)
+    {
+        KEEP(*(.limine_requests))
+    } :rodata
+
+    .limine_requests_end : ALIGN(8)
+    {
+        KEEP(*(.limine_requests_end))
+    } :rodata
+
     .data : ALIGN(4K)
     {
-        KEEP(*(.data.limine_requests))
         *(.data .data.*)
     } :data
 
