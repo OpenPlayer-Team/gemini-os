@@ -5,7 +5,7 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 | Milestone | Obiettivo | Stato |
 |---|---|---|
 | **0.1** | Kernel x86_64 con boot verificato in QEMU e VirtualBox | **Completato in QEMU (BIOS e UEFI)**; VirtualBox **non verificato**; hardware reale non verificato |
-| **0.2** | Memoria (allocatore, PMM/paging), GDT/IDT, interrupt, timer, seriale, framebuffer, tastiera | Pianificato — non implementato |
+| **0.2** | Memoria (allocatore, PMM/paging), GDT/IDT, interrupt, timer, seriale, framebuffer, tastiera | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
 | **0.3** | Terminale e input (terminale interattivo, driver tastiera, modalità terminale) | Pianificato — non implementato |
 | **0.4** | Filesystem e storage (driver disco, filesystem, permessi, test) | Pianificato — non implementato |
 | **0.5** | Networking e servizi (stack TCP/IP, configurazione, servizi, firewall) | Pianificato — non implementato |
@@ -15,6 +15,15 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 | **0.9** | Installer e immagini distribuite (ISO, disco virtuale, microSD) con checksum | Pianificato — non implementato |
 | **1.0** | Release stabile solo dopo tutti i test previsti | Non raggiunto |
 
+## Dettaglio 0.2.0 (fatto)
+
+- GDT/TSS propri con stack IST per double fault e NMI; IDT con 256 vettori, stub assembly per 32 eccezioni e 16 IRQ, gestore comune, `iretq`; fault controllato `int3` (`#BP`) verificato in QEMU.
+- PIC 8259 rimappato (vettori 32..47) con maschere software; pass-through LINT0 ExtINT tramite Local APIC quando l'APIC è attiva; pagina MMIO APIC mappata con page table proprie (uncached).
+- PMM a bitmap (fino a 4 GiB, prime 1 MiB riservate) dalla memory map Limine, paging proprio per 64 pagine heap (256 KiB) a `0xffffff0000000000`, heap free-list con `#[global_allocator]` e self-test `Vec`/`Box`.
+- PIT canale 0 a 100 Hz, contatore tick su IRQ0, self-test di 10 tick; tastiera PS/2 attiva su IRQ1 (scancode set 1, Shift, Caps Lock, Backspace, Invio) con coda eventi.
+- Console testuale framebuffer 78x45 con prompt `gemini> `, echo, Backspace, a capo e scrolling; test QEMU con 31 controlli, input reale via monitor QEMU (tastiera + Backspace + scrolling) su BIOS e UEFI.
+- 52 test host; documentazione, CI, screenshot `docs/images/console-0.2.0.png` e CHANGELOG aggiornati.
+
 ## Dettaglio 0.1.0 (fatto)
 
 - Kernel Rust bare-metal `no_std` x86_64 con Limine 12.12.0, protocollo base revision 6.
@@ -23,13 +32,13 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 - Test automatico QEMU con timeout e log seriale: BIOS e UEFI superati.
 - CI, documentazione e modulo AI/Raspberry Pi solo come progetto (nessuna implementazione finta).
 
-## Prossima attività (0.2)
+## Prossima attività (0.3)
 
-1. GDT/TSS proprie e IDT con gestori di eccezioni e IRQ (PIC 8259 o APIC), test di fault controllato.
-2. Timer PIT e tick, base per scheduler e timeout.
-3. Physical memory manager dalla memory map Limine, page table higher-half proprie, heap kernel con allocatore testato.
-4. Tastiera PS/2 attiva su IRQ e console testuale nel framebuffer con scrolling.
-5. Test host aggiuntivi e test QEMU che verificano tick, allocatore e input; aggiornare report e matrice.
+1. Terminale interattivo sulla console testuale: comandi built-in reali (per esempio `help`, `mem`, `ticks`, `uptime`, `clear`, `halt`/riavvio da definire) con output derivato dallo stato del kernel.
+2. Line editing: cursore modificabile nella riga (frecce sinistra/destra, Home/End se decodificati), cancellazione, limite di lunghezza, cronologia comandi in memoria.
+3. Separazione chiara tra console di boot e modalità terminale (selezione via cmdline o comando); layout tastiera documentato (US).
+4. Test host per il parser/editore di riga e la cronologia; test QEMU che inviano comandi reali e verificano l'output; screenshot aggiornato.
+5. Aggiornare report di test, matrice di compatibilità, architettura e CHANGELOG con prove reali.
 
 ## Criteri di uscita per ogni milestone
 

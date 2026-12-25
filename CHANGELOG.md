@@ -5,8 +5,7 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 ## [Unreleased]
 
 ### Planned
-- 0.2: memory allocator, GDT/IDT, timer, keyboard input, framebuffer console
-- 0.3: terminale e input
+- 0.3: terminale interattivo con comandi, line editing, cronologia
 - 0.4: filesystem e storage
 - 0.5: networking e servizi
 - 0.6: servizio AI userspace per Ollama e Google Gemini
@@ -14,6 +13,45 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 - 0.8: port ARMv6 Raspberry Pi 1
 - 0.9: installer e immagini distribuite
 - 1.0: release stabile solo dopo tutti i test previsti
+
+## [0.2.0] - 2026-12-25
+
+Secondo milestone: memoria gestita dal kernel, interrupt, timer, tastiera PS/2 attiva e console testuale nel framebuffer. Verificato in QEMU BIOS e UEFI; VirtualBox e hardware reale restano non verificati.
+
+### Added
+- GDT propria (null, kernel code 64 bit, kernel data, descrittore TSS) e TSS 64 bit con due stack IST per double fault e NMI; caricamento con `lgdt`/far return/`ltr` e verifica di `cs`/`tr` nel boot log (`CS=0x8`, `TR=0x18`).
+- IDT propria con 256 vettori: stub assembly in `arch/x86_64/isr.S` (Intel syntax) per eccezioni 0..31 e IRQ 0..15, stub condiviso per i vettori riservati; interrupt gate `0x8E`; salvataggio dei 15 registri generali, allineamento stack SysV, dispatch Rust, `iretq`; verifica con `sidt` e con fault controllato `int3` (`#BP`) che riprende dopo `iretq`.
+- Gestore delle eccezioni fatali: qualsiasi eccezione non gestita porta a `GEMINI-OS:PANIC` con vettore, codice errore, RIP, CS e RFLAGS, schermata di panico e halt.
+- PIC 8259 rimappato sui vettori 32..47 con maschere mantenute in software; smascheramento di IRQ0 (timer) e IRQ1 (tastiera); EOI.
+- Pass-through della PIC attraverso la Local APIC: se l'APIC è attiva, il driver mappa la pagina MMIO dell'APIC con le proprie page table (flag uncached PWT+PCD) e smaschera LINT0 in modalità ExtINT; senza questo passaggio Limine/firmware possono lasciare la PIC pendente ma non consegnata alla CPU.
+- Physical memory manager a bitmap (`crates/gemini-memory/src/pmm.rs`, testabile su host): bitmap statica da 128 KiB per fino a 4 GiB di RAM, frame da 4 KiB, prime 1 MiB riservate, regioni `USABLE` della memory map Limine rilasciate, allocazione con hint e riuso dei frame liberati, statistiche.
+- Paging proprio per il range heap: nuove page table PML4/PDPT/PD/PT allocate dal PMM e scritte via HHDM, 64 pagine da 4 KiB mappate a `0xffffff0000000000` (slot PML4 510) con verifica di lettura/scrittura tramite alias fisico.
+- Heap kernel con allocatore free-list (`crates/gemini-alloc`): header 64 byte, split, coalescing, allineamento arbitrario, validazione dei free, 8 test host; `#[global_allocator]` nel kernel con sezioni critiche a interrupt disabilitati e self-test reale con `Vec`/`Box` (somma 5050, 0 byte trattenuti).
+- Timer PIT 8253/8254 canale 0 a 100 Hz (divisore 11932, driver `drivers/pit-8253`), contatore tick atomico su IRQ0, self-test di 10 tick (100 ms nominali).
+- Driver tastiera PS/2 (`drivers/keyboard-ps2`): inizializzazione i8042 (IRQ1, traduzione scancode set 2 → set 1, scanning abilitato, ACK), decoder set 1 con Shift, Caps Lock, Enter, Backspace, tastierino esteso; coda eventi fissa riempita da IRQ1 e consumata dal main loop; 6 test host.
+- Console testuale framebuffer (`kernel/src/console_fb.rs`) basata su `TextGrid` 78x45 (`drivers/framebuffer/src/text.rs`): prompt `gemini> `, echo dei tasti, Backspace, Invio, a capo automatico e scrolling; rendering con header, footer, cursore e palette scura lime/viola; 9 test host del grid.
+- Boot log esteso a 32 righe, con prefissi `[ OK ]`/`[INFO]`/`[WARN]` colorati anche sulla console.
+- Test QEMU aggiornato: monitor telnet su localhost per `sendkey`, verifica di 31 voci nel log seriale, iniezione di `geminix` + Backspace + Invio (`Console input: "gemini"`), 30 righe vuote per superare le 45 righe della griglia e input successivo `ok` (scrolling reale), opzione `GEMINI_SCREENSHOT` per `screendump`.
+- Screenshot reale della console 0.2.0 in `docs/images/console-0.2.0.png`.
+- 36 nuovi test host (totale 52: 8 allocatore, 16 framebuffer di cui 9 grid, 6 tastiera, 16 memoria di cui 7 PMM e 3 indici page table, 3 PIT, 3 seriale).
+
+### Changed
+- Versione del workspace portata a 0.2.0; voce di boot `GEMINI-OS 0.2.0 (x86_64, console)`.
+- La schermata di boot 0.1 (scheda `BOOT REPORT`) è sostituita dalla console testuale; la schermata di panico resta in `kernel/src/bootui.rs`.
+- Il kernel usa `alloc` (con `#[global_allocator]`) e linker script/richieste Limine invariati.
+- Aggiornati README, architettura, build, sicurezza, roadmap, matrice di compatibilità, report di test, troubleshooting, VirtualBox, CI e documenti AI/Raspberry Pi (stato invariato: non implementati).
+
+### Verified
+- `cargo fmt --check`, `cargo clippy -D warnings` (host e kernel), 52 test host superati, build kernel + ISO.
+- Boot QEMU BIOS e UEFI: 31 controlli sul log seriale, tastiera PS/2 con Backspace, scrolling oltre 45 righe; nessun warning.
+- ISO 0.2.0: 4.921.344 byte, SHA256 `b2c309cd4d901e807646d5c83e2a49e9dbe5172cce1d19ae5bea8292bfd8b0ac`; kernel 131.408 byte, entry `0xffffffff80002fda`, SHA256 `5df484463caac14c39a4d6393e1a02fecd0bf1a1cf154e627c9e9350adc74e5c`.
+- Avvio headless con `scripts/run-qemu.sh` e cattura screenshot da QEMU.
+
+### Not included
+- VirtualBox non verificato; hardware x86_64 reale non verificato; nessun supporto o immagine ARMv6/Raspberry Pi 1.
+- Nessuno scheduler, userspace/Ring 3, syscall, terminale con comandi (0.3), filesystem, rete, servizio AI o desktop.
+- APIC timer/IOAPIC, SMP, NMI e double fault con stack IST configurati ma non esercitati; percorso di panico non forzato in un test automatico.
+- Layout tastiera diverso da US; nessun supporto USB HID.
 
 ## [0.1.0] - 2026-12-25
 

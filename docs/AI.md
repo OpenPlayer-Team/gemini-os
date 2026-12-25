@@ -1,6 +1,6 @@
 # Assistente AI (Ollama e Google Gemini)
 
-> **Stato: PROGETTAZIONE, NON IMPLEMENTATO in 0.1.0.** Il servizio `services/ai-service/` non esiste ancora e sarà introdotto nel milestone 0.6. Questo documento fissa requisiti, interfacce previste e politiche di sicurezza. In 0.1.0 il kernel non ha rete, non ha userspace e non contiene alcun client AI, alcuna API key e alcuna cronologia.
+> **Stato: PROGETTAZIONE, NON IMPLEMENTATO in 0.2.0.** Il servizio `services/ai-service/` non esiste ancora e sarà introdotto nel milestone 0.6. Questo documento fissa requisiti, interfacce previste e politiche di sicurezza. In 0.2.0 il kernel non ha rete, non ha userspace e non contiene alcun client AI, alcuna API key e alcuna cronologia.
 
 ## Architettura prevista
 

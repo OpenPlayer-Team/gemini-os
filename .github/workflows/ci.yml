@@ -63,7 +63,7 @@ jobs:
       - name: Upload ISO, checksum, manifest and serial logs
         uses: actions/upload-artifact@v4
         with:
-          name: gemini-os-0.1.0-x86_64-iso
+          name: gemini-os-0.2.0-x86_64-iso
           path: |
             build/gemini-os-*.iso
             build/gemini-os-*.iso.sha256

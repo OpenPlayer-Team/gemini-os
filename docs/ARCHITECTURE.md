@@ -1,127 +1,123 @@
-# Architettura di GEMINI-OS
+# Architettura
 
-Questo documento descrive l'architettura effettiva della versione 0.1.0 e l'architettura prevista per i milestone successivi. Tutto ciò che è marcato **previsto** o **pianificato** non è implementato in 0.1.0.
+Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.2.0. Le sezioni finali descrivono solo i milestone futuri e sono marcate come progetto.
 
 ## Principi
 
-1. **Kernel originale, bare-metal, `no_std`.** Nessun Linux sotto, nessun bootloader Linux, nessuna libreria di sistema nel kernel. Solo Rust `core` e codice scritto nel repository.
-2. **Moduli indipendenti.** Architettura, driver e servizi sono crate/moduli separati con confini chiari. Il codice testabile senza hardware (memory map, packing pixel, divisori UART) è in crate host-testabili.
-3. **Nessuna simulazione.** Ogni riga del boot report deriva da dati reali del bootloader o da self-test hardware (es. loopback UART). Se una funzione manca, il sistema lo dichiara e si ferma o annota un warning.
-4. **Sicurezza e segreti by design.** Nessuna API key o segreto nel kernel, nella ISO, nei log o nel repository. L'assistente AI sarà un servizio userspace separato, con consenso esplicito e nessuna esecuzione automatica di comandi suggeriti.
-5. **Verifica misurabile.** Un componente è dichiarato supportato solo se esiste una prova riproducibile (test automatico, log, screenshot). La matrice è in [COMPATIBILITY.md](COMPATIBILITY.md).
+- **Kernel bare-metal in Rust**: niente Linux sotto, niente boot finto, niente schermate finte. Il codice che gira in QEMU è lo stesso del repository.
+- **`no_std`, senza dipendenze runtime**: il kernel usa solo `core` e `alloc` (con un allocatore proprio); i crate di driver e memoria sono `no_std` e testabili su host.
+- **Logica testabile separata dall'hardware**: driver e crate contengono logica pura coperta da test host; il codice kernel contiene solo l'accesso all'hardware.
+- **Solo x86_64 implementato**: il supporto ARMv6/Raspberry Pi 1 è previsto per il milestone 0.8 e non esiste ancora.
+- **Nessuna funzionalità dichiarata senza prova**: lo stato reale è in [COMPATIBILITY.md](COMPATIBILITY.md) e [TESTING.md](TESTING.md).
 
-## Flusso di boot 0.1.0 (x86_64)
+## Struttura del repository
 
 ```text
-Firmware (SeaBIOS o OVMF/EDK2, BIOS o UEFI)
-        │  carica El Torito (limine-bios-cd.bin / limine-uefi-cd.bin)
-        ▼
-Limine 12.12.0  (config: /boot/limine/limine.conf, timeout 0)
-        │  trova i marker .limine_requests_start / .limine_requests_end,
-        │  risponde alle richieste, mappa HHDM, framebuffer, stack 128 KiB,
-        │  carica l'ELF in higher half e salta a _start con interrupt disabilitati
-        ▼
-gemini-kernel (0xffffffff80000000, protocollo Limine base revision 6)
-        │  1. cli                           (nessuna IDT in 0.1)
-        │  2. init COM1 16550 + loopback    → riga di boot report + seriale
-        │  3. verifica base revision         (BOOT_FAIL se non supportata)
-        │  4. legge bootloader info, cmdline, firmware type
-        │  5. valida il framebuffer 32 bpp RGB e crea l'handle
-        │  6. legge offset HHDM e memory map (riepilogo RAM utilizzabile)
-        │  7. disegna il boot report sul framebuffer
-        │  8. stampa GEMINI-OS:BOOT_OK sul seriale
-        ▼
-halt loop (cli; hlt)
+drivers/
+  serial-16550/         gemini-serial: driver UART 16550 (no_std, 3 test host)
+  framebuffer/          gemini-framebuffer: framebuffer 32 bpp + TextGrid (no_std, 16 test host)
+  keyboard-ps2/         gemini-keyboard: i8042 + decoder scancode set 1 (no_std, 6 test host)
+  pit-8253/             gemini-pit: PIT 8253/8254 (no_std, 3 test host)
+crates/
+  gemini-memory/        memory map Limine, PMM bitmap, indici page table (no_std, 16 test host)
+  gemini-alloc/         allocatore free-list (no_std, 8 test host)
+arch/x86_64/            linker.ld, isr.S
+kernel/src/
+  main.rs               entry point e sequenza di boot
+  bootlog.rs            log di boot copiato in una lista statica (32 righe)
+  console_fb.rs         console testuale 78x45 nel framebuffer
+  bootui.rs             schermata di panico
+  pmm.rs                PMM bitmap statica da 4 GiB
+  paging.rs             page table proprie per heap e MMIO APIC
+  heap.rs               #[global_allocator] con sezioni critiche
+  memory.rs             setup memoria: PMM, heap, self-test
+  timer.rs              tick PIT su IRQ0 e self-test
+  input.rs              coda eventi tastiera
+  sync.rs               sync primitive minime
+  arch/x86_64/          port.rs, gdt.rs, idt.rs, pic.rs, apic.rs
+boot/limine.conf        configurazione Limine
+scripts/                build-iso.sh, run-qemu.sh
+tests/boot_qemu.sh      test QEMU BIOS/UEFI con tastiera e scrolling
+docs/                   documentazione e screenshot reali
 ```
 
-### Richieste Limine
+## Flusso di avvio 0.2.0
 
-Il kernel dichiara a mano le strutture C del protocollo (vedi `kernel/src/limine.rs`, riferimento `limine-protocol` trunk compatibile con Limine 12.12.0) e richiede:
+```text
+Firmware (BIOS o UEFI)
+  └─ Limine 12.12.0 (protocollo base revision 6)
+       ├─ carica boot/gemini-kernel in higher half (0xffffffff80000000)
+       ├─ fornisce HHDM, framebuffer, memory map, cmdline
+       └─ salta a _start → kmain
+            ├─ cli, COM1 16550 (8N1, loopback self-test)
+            ├─ validazione risposte Limine (base revision, firmware, framebuffer, memory map)
+            ├─ console testuale framebuffer (78x45) + replay del log di boot
+            ├─ GDT/TSS (CS=0x8, TR=0x18)
+            ├─ IDT (256 vettori, 48 stub + stub riservato)
+            ├─ PIC 8259 rimappato (vettori 32..47, maschere software)
+            ├─ PMM bitmap (frame 4 KiB, prime 1 MiB riservate)
+            ├─ heap: 64 pagine a 0xffffff0000000000 + self-test Vec/Box
+            ├─ APIC: LINT0 ExtINT pass-through per la PIC
+            ├─ PIT 100 Hz (IRQ0), tastiera PS/2 (IRQ1) e coda eventi
+            ├─ sti; self-test #BP (int3) e 10 tick PIT
+            ├─ marker GEMINI-OS:BOOT_OK
+            └─ main loop: sti; hlt → eventi tastiera → console → log seriale
+```
 
-| Richiesta | Revisione | Uso in 0.1.0 |
+## Memoria
+
+- **HHDM**: offset `0xffff800000000000` fornito da Limine; usato per accedere alle strutture fisiche (page table, memoria map). L'HHDM non copre il MMIO dell'APIC.
+- **PMM** (`kernel/src/pmm.rs`, logica in `crates/gemini-memory/src/pmm.rs`): bitmap statica di 128 KiB (32768 frame da 4 KiB = 128 MiB indirizzi → 4 GiB con 1 bit per frame), inizializzata a "occupato". Le regioni `USABLE` della memory map vengono rilasciate; le prime 1 MiB restano riservate. Allocazione con hint, `free_frame` con controllo, statistiche `free_frames`/`total_frames`.
+- **Paging proprio**: `paging.rs` alloca PML4/PDPT/PD/PT dal PMM e le scrive via HHDM. L'heap occupa 64 pagine (256 KiB) a `HEAP_VIRT_BASE = 0xffffff0000000000` (slot PML4 510) con una PT dedicata. La pagina MMIO dell'APIC è mappata a `APIC_VIRT_BASE = HEAP_VIRT_BASE + 0x1000_0000` con PWT+PCD (uncached). Dopo la mappatura viene eseguita una verifica di scrittura/lettura tramite alias fisico HHDM. Le pagine heap sono RW senza NX.
+- **Heap** (`crates/gemini-alloc`): free-list con header di 64 byte, split, coalescing, allineamenti arbitrari e validazione; `#[global_allocator]` in `kernel/src/heap.rs` esegue le operazioni con interrupt disabilitati (single CPU). Self-test reale nel boot: `Vec` + `Box`, somma 5050, 0 byte trattenuti. Dimensione fissa 256 KiB: esaurimento o doppio free portano a panic.
+
+## CPU, interrupt e timer
+
+- **GDT/TSS** (`arch/x86_64/gdt.rs`): 5 slot: null, kernel code 64 bit (`0x08`), kernel data (`0x10`) e descrittore TSS a 16 byte che occupa due slot (`0x18`). Il TSS ha due stack IST (IST1 per double fault, IST2 per NMI) da 8 KiB ciascuno. Caricamento con `lgdt`, far return, `ltr`, ricaricamento di `ds/es/ss`; il boot log verifica `cs` e `tr`.
+- **IDT** (`arch/x86_64/idt.rs`, stub in `arch/x86_64/isr.S`): 256 vettori con gate `0x8E` (interrupt gate, DPL 0). Stub assembly per eccezioni 0..31 e IRQ 0..15; stub comune per i vettori riservati; uno stub condiviso `isr_common` salva i 15 registri generali, allinea lo stack per la ABI SysV, chiama `isr_dispatch` e ripristina tutto con `iretq`. Nota: gli stub usano la sintassi Intel richiesta da `global_asm!`.
+- **Eccezioni**: `#BP` (int3) e le eccezioni da 8 a 14 sono trattate come fatali (panic); le altre eccezioni non gestite portano a panic con vettore, codice errore, RIP, CS, RFLAGS. Il panico scrive `GEMINI-OS:PANIC`, mostra la schermata di panico e ferma la CPU.
+- **PIC 8259** (`arch/x86_64/pic.rs`): rimappata sui vettori 32..47, maschere tenute in software (non si rilegge l'IMR), EOI; IRQ0 (timer) e IRQ1 (tastiera) smascherati.
+- **Local APIC** (`arch/x86_64/apic.rs`): usata solo per il pass-through. Limine/firmware possono lasciare l'APIC attiva con LINT0 mascherato, bloccando gli interrupt della PIC. Il driver abilita la SVR, smaschera LINT0 in modalità ExtINT (bit di maschera = bit 16 del registro LVT0) e mappa la pagina MMIO dell'APIC con le proprie page table. In QEMU: `0x00008700` in BIOS, `0x00000700` in UEFI. APIC timer, IPI e IOAPIC non sono implementati.
+- **Timer** (`kernel/src/timer.rs`, `drivers/pit-8253`): PIT canale 0 in modalità 3, 100 Hz (divisore 11932), contatore `AtomicU64` incrementato su IRQ0; self-test di 10 tick (100 ms nominali) dopo lo `sti`.
+- **Self-test interrupt**: `int3` viene eseguito con un gestore speciale che verifica il ritorno tramite `iretq`; il log riporta `Interrupts: IF=1, #BP (int3) self-test passed, iretq resumed kernel`.
+
+## Input e console
+
+- **Tastiera** (`drivers/keyboard-ps2`): inizializza il controller i8042 (IRQ1 smascherato, traduzione scancode set 2 → set 1, scanning abilitato, LED spenti), riceve i byte su IRQ1, decodifica scancode set 1 in `KeyEvent { code, pressed }` (lettere, cifre, simboli, Shift, Caps Lock, Enter, Backspace, tastierino esteso). Layout US.
+- **Coda eventi** (`kernel/src/input.rs`): ring buffer statico da 64 eventi riempito dall'IRQ1 e svuotato dal main loop; overflow registrato e ignorato.
+- **Console** (`kernel/src/console_fb.rs` + `TextGrid` in `drivers/framebuffer/src/text.rs`): griglia 78x45, font 8x8 scala 2, 1280x800. Prompt `gemini> `, echo dei caratteri, Backspace, Invio, a capo automatico, scrolling; linea di input limitata a 96 byte; output seriale `[gemini] Console input: "..."`. Header, footer, cursore lime e righe di boot `[ OK ]`/`[INFO]`/`[WARN]`. La console non esegue ancora comandi.
+
+## Moduli
+
+| Componente | Ruolo | Test host |
 |---|---|---|
-| Base revision tag | 6 | Verifica compatibilità e versione caricata |
-| Bootloader info | 0 | Nome/versione nel boot report |
-| Executable cmdline | 0 | `Kernel cmdline: gemini.mode=console` |
-| Firmware type | 0 | `x86 BIOS` oppure `EFI64` |
-| Stack size | 0 | 128 KiB |
-| HHDM | 0 | Offset della mappa diretta higher half |
-| Framebuffer | 0 | Framebuffer primario 1280x800x32 |
-| Memory map | 0 | Conteggio regioni e RAM utilizzabile |
+| `crates/gemini-serial` | UART 16550 COM1 | 3 |
+| `crates/gemini-framebuffer` | framebuffer 32 bpp + `TextGrid` | 16 |
+| `crates/gemini-keyboard` | i8042 + decoder scancode set 1 | 6 |
+| `crates/gemini-pit` | calcolo divisore PIT | 3 |
+| `crates/gemini-memory` | memory map, PMM bitmap, indici page table | 16 |
+| `crates/gemini-alloc` | allocatore free-list | 8 |
+| `kernel` | boot, paging, heap, interrupt, timer, input, console | — (testato in QEMU) |
 
-Le richieste e i marker stanno nella sezione `.limine_requests` (con `.limine_requests_start` e `.limine_requests_end`), tenuta dal linker script in un segmento `PT_LOAD` leggibile/scrivibile dedicato. Il kernel è un ELF64 `ET_EXEC` non-PIE in higher half, compilato con `code-model=kernel` e `relocation-model=static`; questa combinazione è necessaria perché Limine lo carichi in modo deterministico (la prima prova con ELF PIE non superava il boot).
+## Scelte e limiti attuali
 
-### Memoria in 0.1.0
+- **Una CPU sola**: niente SMP, niente scheduler. Il main loop usa `sti; hlt` e consuma la coda di input.
+- **Tutto in Ring 0**: non esistono processi, syscall o isolamento tra kernel e applicazioni. Il servizio AI sarà un servizio userspace separato solo dal milestone 0.6.
+- **Heap fisso**: 256 KiB, senza crescita. La memoria dei frame liberi oltre i 4 GiB non è indirizzabile dal PMM bitmap attuale.
+- **Tastiera PS/2 soltanto**: nessun driver USB HID, nessun layout diverso da US.
+- **Framebuffer 1280x800 in QEMU**: la console si adatta in righe/colonne alla geometria; altri formati sono gestiti dal driver ma non provati in QEMU.
+- **Panico non recuperabile**: il sistema si ferma.
+- **Nessuna rete, filesystem, AI, desktop**: non esistono codice o schermate finte.
 
-- Il kernel è linkato a `0xffffffff80000000`; i segmenti sono mappati da Limine con i permessi del linker script (testo RX, rodata R, dati/richieste RW).
-- L'HHDM è fornita da Limine (`0xffff800000000000` in QEMU) e serve per accedere a strutture e framebuffer.
-- La memory map viene solo letta e riepilogata; **non esiste ancora** un allocatore, una paginazione propria o un heap. Il framebuffer è mappato dal bootloader.
-- La memoria utilizzabile riportata in QEMU (254 MiB con 256 MiB di RAM in BIOS, 465 MiB con 512 MiB in UEFI) è la somma delle regioni `USABLE` della mappa Limine.
+## Progetto per i prossimi milestone
 
-### Moduli e crate
+Le voci seguenti sono **pianificate, non implementate**:
 
-| Percorso | Tipo | Responsabilità | Test |
-|---|---|---|---|
-| `kernel/` | bin `no_std` | Entry point, richieste Limine, boot report, panic handler, orchestrazione | build per `x86_64-unknown-none`; verifica reale via QEMU |
-| `drivers/serial-16550/` | lib `no_std` | UART 16550 su COM1, baud, loopback, scrittura polled, CRLF | 3 test host |
-| `drivers/framebuffer/` | lib `no_std` | Validazione framebuffer 32 bpp RGB, pixel/rettangoli, testo 8x8 | 7 test host |
-| `crates/gemini-memory/` | lib `no_std` | Tipi memory map, accumulatore e riepilogo senza allocazioni | 6 test host |
-| `arch/x86_64/linker.ld` | linker script | Layout higher half e sezione richieste Limine | verificato dal boot QEMU |
-
-### Boot report e seriale
-
-Il kernel non usa `alloc`. Ogni riga del report è formattata in un buffer fisso (`FixedString<112>`) e inviata subito a COM1 con il prefisso `[gemini] ` (o `[gemini] WARN: `). Lo stesso elenco viene disegnato sul framebuffer. Il marker finale `GEMINI-OS:BOOT_OK version=0.1.0 arch=x86_64 mode=console` è il contratto usato dal test automatico. In caso di panico viene stampato `GEMINI-OS:PANIC ...`, disegnata una schermata di panico e la CPU si ferma.
-
-## Architettura prevista per i milestone successivi
-
-> Le sezioni seguenti descrivono il progetto. **Non sono implementate in 0.1.0** e le directory citate non esistono ancora.
-
-### 0.2 — Memoria, interrupt, seriale, framebuffer
-
-- `arch/x86_64/`: entry assembly, GDT/TSS, IDT, eccezioni, PIC/APIC, port I/O.
-- `memory/`: parser della memory map Limine → physical memory manager a bitmap, paginazione higher-half, heap kernel con allocatore (es. linked-list o slab) dopo `kmain`.
-- `interrupts/`: IDT, gestori di eccezioni e IRQ, timer PIT/APIC.
-- Console framebuffer con scrolling e input tastiera PS/2 attivo su IRQ.
-
-### 0.3 — Terminale e input
-
-- Terminale kernel/userspace con line editing, cronologia, comandi built-in.
-- Driver tastiera (PS/2 e USB HID), mappatura tastiera, modalità terminale selezionabile in `limine.conf` tramite cmdline.
-
-### 0.4 — Filesystem e storage
-
-- Driver disco (AHCI/ATA, virtio-blk) e immagine disco QEMU/VirtualBox.
-- Filesystem originale o dedicato documentato, permessi, mount, strumenti di ispezione, test di corruzione.
-
-### 0.5 — Networking e servizi
-
-- Stack TCP/IP, driver virtio-net/e1000, DHCP, DNS, socket; servizio di configurazione e firewall quando implementabile.
-- Bus IPC e supervisore di servizi userspace.
-
-### 0.6 — Assistente AI (servizio userspace separato)
-
-- `services/ai-service/`: processo userspace separato dal kernel, client HTTP(S) per Ollama e Google Gemini, selettore provider (Ollama/Gemini/Automatico), verifica connessione, timeout, errori, streaming se supportato, cronologia, configurazione.
-- Segreti solo in archivio protetto o variabili d'ambiente del servizio; mai in kernel, ISO, log o repository.
-- Nessun invio di dati a un provider senza consenso; nessuna esecuzione automatica di comandi suggeriti.
-- Su Raspberry Pi 1 solo AI remota via rete. Dettagli: [AI.md](AI.md).
-
-### 0.7 — Desktop grafico
-
-- `desktop/`: compositore/UI originale ispirata a Windows 11/Linux, tema scuro, accenti lime e viola, pannello applicazioni, finestre, taskbar.
-- `applications/`: terminale, file manager, impostazioni, monitor di sistema, AI Assistant.
-- UI framebuffer leggera per hardware limitato (incl. ARMv6).
-- La schermata di boot 0.1.0 **non è** un desktop e non finge di esserlo.
-
-### 0.8 — Port ARMv6 Raspberry Pi 1
-
-- `arch/armv6/`: target ARM1176JZF-S / ARMv6ZK, 32-bit, VFPv2, senza NEON e senza istruzioni ARMv7/AArch64.
-- Boot via firmware GPU (bootcode.bin → start.elf) con `kernel.img` a `0x8000` e driver PL011, System Timer, mailbox framebuffer, EMMC.
-- Immagine `.img` per microSD con checksum; test su hardware reale o emulazione adeguata prima di dichiarare supporto. Dettagli: [RASPBERRY_PI_1.md](RASPBERRY_PI_1.md).
-
-### 0.9 — Installer e immagini distinte
-
-- Installer con partizionamento, copy-on-write delle immagini e verifica SHA256; ISO x86_64, disco virtuale QEMU/VirtualBox, immagine microSD ARMv6.
-
-### 1.0 — Release stabile
-
-- Solo dopo tutti i test previsti: unit test, integration test, boot QEMU BIOS/UEFI, VirtualBox, ARMv6, sicurezza, documentazione e artefatti firmati/verificati.
+- **0.3 Terminale e input**: terminale interattivo con comandi built-in reali, line editing (frecce, Home/End), cronologia, modo terminale; test host del parser e test QEMU con comandi.
+- **0.4 Filesystem e storage**: driver disco (ATA/AHCI o virtio-blk), filesystem con permessi, test di persistenza.
+- **0.5 Networking e servizi**: stack TCP/IP, configurazione di rete, servizi e firewall.
+- **0.6 Assistente AI**: servizio userspace separato dal kernel, provider Ollama e Google Gemini, selettore provider, streaming, cronologia; vedi [AI.md](AI.md).
+- **0.7 Desktop**: interfaccia grafica moderna scura lime/viola con finestre, taskbar, terminale, file manager, impostazioni, monitor di sistema e AI Assistant; variante leggera per hardware limitato.
+- **0.8 ARMv6**: porting su Raspberry Pi 1 (ARM1176JZF-S), immagine microSD; vedi [RASPBERRY_PI_1.md](RASPBERRY_PI_1.md).
+- **0.9 Installer**: immagini per ISO, disco virtuale e microSD con checksum.
+- **1.0**: solo dopo tutti i test previsti.
