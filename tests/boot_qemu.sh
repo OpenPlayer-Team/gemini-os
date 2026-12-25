@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Automated QEMU boot test for GEMINI-OS 0.1.0 (x86_64, Limine).
+# Automated QEMU boot + keyboard test for GEMINI-OS 0.2.0 (x86_64, Limine).
 #
 # Usage:
 #   tests/boot_qemu.sh              # legacy BIOS boot (SeaBIOS)
 #   tests/boot_qemu.sh uefi         # UEFI boot (OVMF/EDK2 on Q35)
 #
-# The chosen ISO is booted headless, the serial log is captured under
-# build/logs/ and the boot markers are verified with a hard timeout.
-# Exit status 0 means every check passed.
+# The chosen ISO is booted headless and the serial log is captured under
+# build/logs/. Once GEMINI-OS:BOOT_OK appears, the test types "geminix" plus
+# Backspace and Enter through the QEMU monitor (PS/2 keyboard on IRQ1) and
+# expects the kernel serial log to show Console input: "gemini". Then 30
+# empty lines overflow the 45-row text grid to exercise scrolling and the
+# test types "ok" + Enter. Exit status 0 means every check passed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,6 +36,7 @@ ISO="${GEMINI_ISO:-$ROOT/build/gemini-os-${VERSION}-x86_64.iso}"
 LOG="${QEMU_LOG:-$DEFAULT_LOG}"
 QEMU_BIN="${QEMU:-qemu-system-x86_64}"
 TIMEOUT="${QEMU_TIMEOUT:-60}"
+KEY_TIMEOUT="${QEMU_KEY_TIMEOUT:-20}"
 
 if ! command -v "$QEMU_BIN" >/dev/null 2>&1; then
     echo "error: '$QEMU_BIN' not found; install QEMU (see docs/BUILD.md)" >&2
@@ -53,7 +57,7 @@ find_first() {
     return 1
 }
 
-QEMU_ARGS=(-cdrom "$ISO" -boot d -display none -vga std -monitor none -nic none -no-reboot)
+QEMU_ARGS=(-cdrom "$ISO" -boot d -display none -vga std -nic none -no-reboot)
 if [ "$FW" = "uefi" ]; then
     OVMF_CODE="${OVMF_CODE:-$(find_first \
         /usr/share/OVMF/OVMF_CODE_4M.fd \
@@ -84,9 +88,43 @@ fi
 mkdir -p "$(dirname "$LOG")"
 rm -f "$LOG"
 
+# Start QEMU with a telnet monitor on localhost so the test can inject PS/2
+# keys with `sendkey`. The port is random by default; set QEMU_MONITOR_PORT to
+# force one.
+PORT="${QEMU_MONITOR_PORT:-0}"
+start_qemu() {
+    local attempt
+    for attempt in 1 2 3; do
+        if [ "$PORT" -eq 0 ] || [ -z "${QEMU_MONITOR_PORT:-}" ]; then
+            PORT=$(( 20000 + RANDOM % 20000 ))
+        fi
+        "$QEMU_BIN" "${QEMU_ARGS[@]}" \
+            -monitor "telnet:127.0.0.1:$PORT,server=on,wait=off" \
+            -serial "file:$LOG" &
+        QEMU_PID=$!
+        sleep 0.5
+        if kill -0 "$QEMU_PID" 2>/dev/null; then
+            return 0
+        fi
+        wait "$QEMU_PID" 2>/dev/null || true
+        if [ -n "${QEMU_MONITOR_PORT:-}" ]; then
+            break
+        fi
+    done
+    echo "error: cannot start QEMU (monitor port $PORT busy?)" >&2
+    return 1
+}
+
+monitor_send() {
+    local cmd="$1"
+    exec 3<>"/dev/tcp/127.0.0.1/$PORT" 2>/dev/null || return 1
+    printf '%s\r\n' "$cmd" >&3
+    sleep 0.05
+    exec 3>&-
+}
+
 echo "==> Booting $ISO in QEMU [${FW}] (timeout ${TIMEOUT}s, serial log: $LOG)"
-"$QEMU_BIN" "${QEMU_ARGS[@]}" -serial "file:$LOG" &
-QEMU_PID=$!
+start_qemu
 
 cleanup() {
     if kill -0 "$QEMU_PID" 2>/dev/null; then
@@ -116,11 +154,64 @@ if [ "$boot_ok" -eq 0 ] && kill -0 "$QEMU_PID" 2>/dev/null; then
         boot_ok=1
     fi
 fi
+
+# Keyboard test: type "geminix", erase the last char with Backspace, Enter.
+keyboard_ok=0
+scroll_ok=0
+if [ "$boot_ok" -eq 1 ]; then
+    sleep 0.4
+    for key in g e m i n i x backspace ret; do
+        monitor_send "sendkey $key" || true
+        sleep 0.25
+    done
+    key_deadline=$((SECONDS + KEY_TIMEOUT))
+    while [ "$SECONDS" -lt "$key_deadline" ]; do
+        if grep -aqF -- 'Console input: "gemini"' "$LOG" 2>/dev/null; then
+            keyboard_ok=1
+            break
+        fi
+        sleep 0.2
+    done
+
+    # Optional screenshot of the console with the boot log and typed input.
+    if [ -n "${GEMINI_SCREENSHOT:-}" ] && [ "$keyboard_ok" -eq 1 ]; then
+        case "$GEMINI_SCREENSHOT" in
+            /*) shot="$GEMINI_SCREENSHOT" ;;
+            *) shot="$ROOT/$GEMINI_SCREENSHOT" ;;
+        esac
+        rm -f "$shot"
+        monitor_send "screendump $shot" || true
+        sleep 0.8
+    fi
+
+    if [ "$keyboard_ok" -eq 1 ]; then
+        # Scrolling test: 30 empty input lines overflow the 45-row grid.
+        for _ in $(seq 1 30); do
+            monitor_send "sendkey ret" || true
+            sleep 0.15
+        done
+        for key in o k ret; do
+            monitor_send "sendkey $key" || true
+            sleep 0.2
+        done
+        scroll_deadline=$((SECONDS + KEY_TIMEOUT))
+        while [ "$SECONDS" -lt "$scroll_deadline" ]; do
+            if grep -aqF -- 'Console input: "ok"' "$LOG" 2>/dev/null; then
+                scroll_ok=1
+                break
+            fi
+            sleep 0.2
+        done
+    fi
+fi
+
 cleanup
 trap - EXIT
 
 failures=0
+checks=0
 check_has() {
+    checks=$((checks + 1))
     if grep -aFq -- "$1" "$LOG" 2>/dev/null; then
         echo "  PASS  contains: $1"
     else
@@ -129,6 +220,7 @@ check_has() {
     fi
 }
 check_has_not() {
+    checks=$((checks + 1))
     if grep -aFq -- "$1" "$LOG" 2>/dev/null; then
         echo "  FAIL  unexpected: $1"
         failures=$((failures + 1))
@@ -149,13 +241,33 @@ check_has "32 bpp RGB"
 check_has "HHDM: direct map offset 0x"
 check_has "Memory map: "
 check_has "MiB usable"
-check_has "Kernel: GEMINI-OS ${VERSION} x86_64, panic handler active"
-check_has "Interrupts: masked"
+check_has "CPU: GDT loaded (CS=0x8), TSS active (TR=0x18)"
+check_has "CPU: IDT loaded (256 vectors, limit 4095)"
+check_has "PIC: 8259 remapped to vectors 32-47"
+check_has "APIC: LINT0 ExtINT unmasked (0x"
+check_has "for PIC pass-through"
+check_has "PMM: bitmap, "
+check_has "frames free"
+check_has "Paging: 64 pages mapped at 0xffffff0000000000 (own PT)"
+check_has "Heap: 256 KiB free-list, Vec/Box self-test OK (sum 5050, leaked 0 B)"
+check_has "Timer: PIT channel 0 at 100 Hz armed (divisor 11932)"
+check_has "Keyboard: PS/2 enabled on IRQ1, scancode set 1, ACK ok"
+check_has "Interrupts: IF=1, #BP (int3) self-test passed, iretq resumed kernel"
+check_has "Timer: tick self-test passed (10 IRQ0 ticks)"
+check_has "Kernel: GEMINI-OS ${VERSION} x86_64, interrupts active"
+check_has 'Console input: "gemini"'
+check_has 'Console input: "ok"'
 check_has_not "GEMINI-OS:PANIC"
 check_has_not "GEMINI-OS:BOOT_FAIL"
 check_has_not "WARN:"
 check_has_not "loopback FAILED"
 
+if [ "$keyboard_ok" -ne 1 ]; then
+    echo "  FAIL  keyboard input not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$scroll_ok" -ne 1 ]; then
+    echo "  FAIL  post-scroll input not observed within ${KEY_TIMEOUT}s"
+fi
 if [ "$timed_out" -eq 1 ]; then
     echo "==> TIMEOUT: no BOOT_OK marker within ${TIMEOUT}s"
 fi
@@ -170,8 +282,8 @@ else
 fi
 echo "============================="
 
-if [ "$failures" -ne 0 ] || [ "$boot_ok" -ne 1 ]; then
-    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_ok=$boot_ok, timed_out=$timed_out)"
+if [ "$failures" -ne 0 ] || [ "$boot_ok" -ne 1 ] || [ "$keyboard_ok" -ne 1 ] || [ "$scroll_ok" -ne 1 ]; then
+    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_ok=$boot_ok, keyboard_ok=$keyboard_ok, scroll_ok=$scroll_ok, timed_out=$timed_out)"
     exit 1
 fi
-echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64)"
+echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + scroll)"
