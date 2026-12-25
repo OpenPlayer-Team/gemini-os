@@ -1,309 +1,201 @@
-# Report di test — GEMINI-OS 0.4.0
+# Test e risultati — 0.5.0
 
-Data dell'esecuzione: **2026-12-25** (UTC). Questo report riporta solo test realmente eseguiti in questo ambiente. Tutto ciò che non è stato eseguito è elencato in "Non eseguito".
+Report della build **0.5.0** verificata il 25 dicembre 2026 in questo ambiente. Tutti i numeri, gli hash e le righe di log qui riportati vengono dalle esecuzioni reali di questa build. Le voci non eseguite sono elencate in [Non eseguito](#non-eseguito).
 
 ## Ambiente
 
-| Voce | Valore |
-|---|---|
-| Host | Ubuntu 24.04.5 LTS, x86_64, 2 vCPU, 4 GiB RAM, container senza root/sudo |
-| Rust | `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0`, target `x86_64-unknown-none` |
-| Limine | 12.12.0 (archivio `limine-binary.tar.xz`, SHA256 `112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30`) |
-| xorriso | 1.5.6 |
-| QEMU | 8.2.2 (pacchetto Ubuntu 1:8.2.2+ds-0ubuntu1), avviato senza `-enable-kvm` |
-| OVMF | 2024.02-2 (solo per il test UEFI) |
-
-Nota sull'ambiente: il container non ha root né QEMU/xorriso preinstallati. QEMU, xorriso, le librerie e OVMF sono estratti da pacchetti Ubuntu in una directory utente e resi disponibili tramite wrapper nel `PATH`; gli script del repository non contengono percorsi specifici dell'ambiente. La CI GitHub installa gli stessi strumenti con `apt-get` su `ubuntu-24.04`.
+- Linux x86_64 (container), Rust 1.101.0 (`rust-toolchain.toml`), target `x86_64-unknown-none`, `rustfmt`, `clippy`.
+- QEMU 8.2.2 (`qemu-system-x86_64`), SeaBIOS per il boot BIOS, OVMF 4M (`OVMF_CODE_4M.fd`, `OVMF_VARS_4M.fd`) per il boot UEFI.
+- `xorriso` 1.5.6, GNU Make, `cc`, Python 3.12 (`http.server`), `curl` 8.5, Limine 12.12.0 (scaricato e verificato dallo script di build: SHA256 `8262c94a…`, vedi [BUILD.md](BUILD.md)).
+- Nessun root, nessun KVM: QEMU gira in emulazione TCG. Timeout usato per i test: 90 s per singolo avvio.
 
 ## Risultati
 
 | # | Verifica | Comando | Esito |
 |---|---|---|---|
-| 1 | Formattazione | `cargo fmt --all -- --check` | **PASS** (exit 0) |
-| 2 | Clippy crate host | `cargo clippy --workspace --exclude gemini-kernel --all-targets --locked -- -D warnings` | **PASS** (exit 0) |
-| 3 | Clippy kernel (target bare-metal) | `cargo clippy -p gemini-kernel --target x86_64-unknown-none --locked -- -D warnings` | **PASS** (exit 0) |
-| 4 | Test host | `cargo test --workspace --exclude gemini-kernel --locked` | **PASS** — 92 test superati, 0 falliti |
-| 5 | Build kernel + ISO | `./scripts/build-iso.sh` | **PASS** |
-| 6 | Test QEMU BIOS (due avvii, stesso disco) | `GEMINI_SCREENSHOT=build/screen-0.4.ppm ./tests/boot_qemu.sh` | **PASS** — 92 controlli + tastiera + terminale + filesystem + persistenza |
-| 7 | Test QEMU UEFI (due avvii, stesso disco) | `OVMF_CODE=... OVMF_VARS=... ./tests/boot_qemu.sh uefi` | **PASS** — 92 controlli + tastiera + terminale + filesystem + persistenza |
-| 8 | Schermata del terminale | `screendump` QEMU → `docs/images/terminal-0.4.0.png` | **PASS** — 1280x800, 13.278 byte |
-| 9 | Immagine disco vuota | `./scripts/make-disk.sh` | **PASS** — 1.048.576 byte, `.sha256` e manifest |
-| 10 | Boot interattivo headless | `timeout 8 ./scripts/run-qemu.sh` | **PASS** — avvio completo, disco rilevato e marker `BOOT_OK`; uscita 124 per timeout (atteso) |
-| 11 | Sintassi script | `bash -n scripts/*.sh tests/*.sh` | **PASS** (exit 0) |
+| 1 | Formattazione | `cargo fmt --all --check` | Pulito |
+| 2 | Clippy host | `cargo clippy --workspace --exclude gemini-kernel --all-targets --locked --offline -- -D warnings` | Pulito (0 warning) |
+| 3 | Clippy kernel | `cargo clippy -p gemini-kernel --target x86_64-unknown-none --locked --offline -- -D warnings` | Pulito (0 warning) |
+| 4 | Test host | `cargo test --workspace --exclude gemini-kernel --locked --offline` | **112 test superati**, 0 falliti |
+| 5 | Build kernel + ISO | `./scripts/build-iso.sh` | ISO 5.017.600 byte, SHA256 `4999f5e1…8bbeb83` |
+| 6 | Test QEMU BIOS | `GEMINI_SCREENSHOT=build/screen-0.5.ppm ./tests/boot_qemu.sh` | **PASSED** [bios], 0.5.0, 126 controlli + tastiera + terminale + filesystem + networking + persistenza |
+| 7 | Test QEMU UEFI | `OVMF_CODE=... OVMF_VARS=... ./tests/boot_qemu.sh uefi` | **PASSED** [uefi], 0.5.0, 126 controlli + tastiera + terminale + filesystem + networking + persistenza |
+| 8 | Screenshot | `screendump` QEMU durante il test BIOS | `docs/images/terminal-0.5.0.png`, 23.870 byte, 1280x800, SHA256 `09c1e451…4c205fab` |
+| 9 | Disco vuoto | `./scripts/make-disk.sh` | `build/gemini-disk-0.5.0.img`, 1.048.576 byte, SHA256 `30e14955…fcb58` (stessi byte dei dischi dei test `build/gemini-test-disk-{bios,uefi}.img`) |
+| 10 | Avvio interattivo headless | `timeout 8 ./scripts/run-qemu.sh` | Boot fino a `BOOT_OK version=0.5.0`, righe `Net:` e DHCP reali; uscita 124 per timeout (atteso) |
+| 11 | Sintassi script | `bash -n scripts/*.sh tests/*.sh` | Pulito |
 
-### Dettaglio test host (92 test)
+## Test host (112)
 
-- `gemini-alloc`: 8 test (init e allineamento, alloc/free, allineamenti, split e riuso, coalescing, richieste fuori dimensione, free invalidi/doppi, stress deterministico).
-- `gemini-ata`: 6 test (parsing di modello e settori da `IDENTIFY`, trim di spazi e padding, rifiuto di buffer zero e bus flottante, supporto LBA mancante, modello vuoto, divisione dei registri LBA28 e limiti).
-- `gemini-framebuffer`: 17 test (7 del driver: configurazioni, packing RGB/BGR, clipping, bounds, glifi, non ASCII; 10 del `TextGrid`: stili, wrap a fine colonna, newline con scroll, `scroll_up`, backspace senza cancellare il prompt, tab, caratteri non stampabili, `clear`, griglia 0x0, `set_cursor` con clamping).
-- `gemini-fs`: 17 test su un disco in memoria: format e info (disco non formattato rifiutato, geometria, root, statistiche), dimensione minima e limite a 4096 blocchi, scrittura/lettura/elenco con buffer piccolo, sovrascrittura e rilascio blocchi, limite 4096 byte e spazio esaurito senza perdite, directory e path annidati, nomi/path non validi e operazioni su root, rimozione di file e directory vuote con conteggio blocchi, permessi file e conservazione del modo dopo sovrascrittura, permessi directory (lettura, scrittura, attraversamento), permessi di root, persistenza dopo rimontaggio con permessi, superblocco non formattato/corrotto/troncato, puntatori di blocco corrotti, stringhe di modo, limite inode e riuso, tombstone e directory su più blocchi.
-- `gemini-keyboard`: 7 test (lettere/cifre/simboli, Shift, Caps Lock, tasti estesi con frecce/Home/End/Delete e keypad Enter, codici estesi sconosciuti ignorati, codici sconosciuti, byte di configurazione controller).
-- `gemini-memory`: 16 test (6 memory map, 7 PMM bitmap, 3 indici page table e indirizzi canonici).
-- `gemini-pit`: 3 test (divisori standard, frequenze fuori range, frequenza reale).
-- `gemini-serial`: 3 test (divisori di baud, baud non validi, CRLF).
-- `gemini-shell`: 15 test (ordine cronologia; salto di righe vuote e duplicati consecutivi; scarto della voce più vecchia quando piena; sanificazione/truncamento a 69 caratteri; inserimento al cursore; rifiuto di caratteri non stampabili e limite riga; Backspace/Delete attorno al cursore; navigazione con limiti; Up/Down con ripristino della bozza; uscita dalla cronologia dopo una modifica; `accept` registra e azzera; riga inviata indipendente dall'editor; parsing di comando e argomenti; rifiuto di righe vuote; argomenti opzionali).
+Comando: `cargo test --workspace --exclude gemini-kernel --locked --offline`. Nessuna rete, nessun segreto, nessun hardware. I crate con nuovo codice in 0.5:
 
-### Artefatti della build verificata
+| Crate | Test | Copertura |
+|---|---|---|
+| `gemini-net` (`crates/gemini-net`) | 14 | checksum IPv4 (esempio RFC 1071: `0xB861`), header IPv4 e rifiuto di versione/TTL/frammenti, Ethernet (tipo, broadcast, MAC), ARP (request, reply, cache a 8 voci con sostituzione), ICMP echo (request → reply), UDP (checksum con pseudo-header), TCP (checksum, SYN, numeri di sequenza), DHCP (build DISCOVER/REQUEST, parse OFFER/ACK con opzioni 53/54/1/3/6/51), DNS (query A con RD, nome con compressione e CNAME nella risposta), firewall (prima regola, default allow, contatori, rimozione, regole TCP/UDP distinte) |
+| `gemini-e1000` (`drivers/e1000`) | 6 | dimensione descrittori RX/TX (16 byte), MAC da word EEPROM, validazione MAC, valori RAL/RAH, bit RCTL/TCTL/TIPG e comando TX, offset dei registri |
 
-```text
-artifact: gemini-os-0.4.0-x86_64.iso
-version: 0.4.0
-target: x86_64 (Limine protocol, base revision 6)
-bootloader: Limine 12.12.0
-iso_filesystem: ISO 9660 + Rock Ridge + Joliet + El Torito (BIOS/UEFI) + HFS+
-size_bytes: 4970496
-sha256: 175db8d4d8448dfe67a0857dff99033c1dec338545f3ba932ba906b0b1898f62
-built_utc: 2026-12-25T15:50:33Z
-```
+Altri crate (invariati dalla 0.4): allocatore 8, ATA 6, framebuffer 17, GemFS 17, tastiera 7, memoria 16, PIT 3, seriale 3, shell 15. Totale 14 + 6 + 86 = **112**.
 
-Kernel ELF (`target/x86_64-unknown-none/release/gemini-kernel`): 180.920 byte, SHA256 `033e6e6e6541780f4ce66745341c296aa64fe5109f0355fa545053da52726419`, ELF64 `ET_EXEC`, macchina AMD x86-64, entry `0xffffffff8000442e`, 4 segmenti `PT_LOAD`.
+## Test QEMU (126 controlli)
 
-Immagine disco vuota (`./scripts/make-disk.sh`):
+Script: `tests/boot_qemu.sh` (BIOS) e `tests/boot_qemu.sh uefi`. Ogni esecuzione fa **due avvii** con lo stesso disco e lo stesso ISO; il disco è azzerato all'inizio del test. La rete usa:
 
 ```text
-artifact: gemini-disk-0.4.0.img
-version: 0.4.0
-format: raw disk image (attached as ATA primary master)
-geometry: 1048576 bytes (2048 sectors of 512 bytes, 1024 KiB)
-filesystem: none (blank; run 'format' in the GEMINI-OS terminal, GemFS v1)
-size_bytes: 1048576
-sha256: 30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58
-created_utc: 2026-12-25T15:40:09Z
+-netdev user,id=n0,hostfwd=tcp:127.0.0.1:<PORTA>-:8080 -device e1000,netdev=n0,romfile=
 ```
 
-La ISO non è riproducibile bit per bit: ogni build genera nuovi timestamp e quindi un nuovo SHA256. I valori sopra sono quelli della build su cui sono stati eseguiti i test 6-10. Il disco di test usato dai test 6 e 7 è un'immagine separata da 1 MiB ricreata da zero a ogni esecuzione (`build/gemini-test-disk-bios.img` e `build/gemini-test-disk-uefi.img`).
+con `<PORTA>` scelta libera in `20000..60000` (`pick_port`) e un server HTTP locale `python3 -m http.server` su `127.0.0.1:<HTTP_PORT>` che serve `build/http-root/index.html` (contenuto `GEMINI-OS fetch test payload 0.5.0`). `GEMINI_HOSTFWD_PORT` e `GEMINI_HTTP_PORT` forzano le porte.
 
-### Log seriale — QEMU BIOS, boot A (`build/logs/qemu-boot.log`, estratto)
+### Boot A (sequenza)
 
-Boot (la memoria utilizzabile può variare di 1 MiB tra un avvio e l'altro; questo è il valore osservato in questa esecuzione):
+1. Controlli di avvio ereditati da 0.1-0.2 (Limine, framebuffer, memory map, HHDM, GDT/TSS/IDT, `int3`, PIC/PIT, heap, tastiera, comandi `mem`/`ticks`/`uptime`/`version`, `echo`, comando sconosciuto, `help`).
+2. Terminale 0.3: editing di riga con `sendkey` (frecce, Home/End, Backspace, Delete), cronologia, `clear`, scrolling.
+3. Filesystem 0.4: `disk` (QEMU HARDDISK, 2048 settori), `format`, `mkdir docs`, `write docs/note.txt`, `ls`, `cat`, `chmod 400`, errori permessi, `rm`, `rmdir`, `format` senza `force` rifiutato.
+4. **Rete 0.5** (in quest'ordine, output nel log seriale):
+   - righe di boot `Net: Intel e1000 82540EM, MAC 52:54:00:12:34:56, link up` e `Net: DHCP 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s`;
+   - `net`: NIC/MAC/link, IPv4, contatori;
+   - `ping 10.0.2.2 3`: 3 richieste inviate, 3 ricevute, `ttl=255 time<10 ms`, 0% loss;
+   - `dns example.com`: record A reale via `10.0.2.3`;
+   - `fetch 10.0.2.2 <HTTP_PORT> /index.html`: `HTTP/1.0 200 OK` e corpo `GEMINI-OS fetch test payload 0.5.0`;
+   - `curl` del host verso `http://127.0.0.1:<PORTA>/`: risposta con `GEMINI-OS 0.5.0 net service`, `mac=52:54:00:12:34:56`, `ip=10.0.2.15/24 gateway=10.0.2.2 dns=10.0.2.3`, `http_requests=1`; il log seriale riporta `[net] HTTP service: ... bytes sent to 10.0.2.2:<porta>`;
+   - `fw block tcp 8080`: nuovo `curl` del host fallisce (nessuna risposta);
+   - `fw allow tcp 8080`: nuovo `curl` del host riesce;
+   - `fw`: regole e contatori (`default allow, 1 rules, allowed ..., blocked ...`);
+   - `netconfig 10.0.2.16 255.255.255.0 10.0.2.2 10.0.2.3`: `IPv4: 10.0.2.16/24 gateway 10.0.2.2 dns 10.0.2.3 (static, lease 0 s)`; nuovo `curl` del host riesce con `ip=10.0.2.16/24`;
+   - `dhcp`: `DHCP: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s`; nuovo `curl` del host riesce con `ip=10.0.2.15/24`;
+   - sequenza finale di `sendkey` (`net` e `ping 10.0.2.2 1`), screenshot, controlli su testo del terminale e contatori finali.
+5. Prima del reset: verifica dei flag `net_ok`, `firewall_ok`, `dhcp_static_ok`, `service_ok`, `blocked_ok`, `allowed_ok`, `restored_ok` e dei testi nel log.
+
+### Boot B (persistenza + rete)
+
+Stesso disco del boot A. Controlla la persistenza di file, directory, permessi e contatori GemFS (come in 0.4), poi `net` (nuova NIC e nuovo DHCP, contatori azzerati) e `ping 10.0.2.2 1` (1 risposta ricevuta), quindi esce con `poweroff` (ACPI) o `reboot` (triple fault). Log in `build/logs/qemu-boot-reboot.log` (BIOS) e `build/logs/qemu-boot-uefi-reboot.log` (UEFI).
+
+## Artefatti 0.5.0 verificati
+
+| Artefatto | Dettagli |
+|---|---|
+| `build/gemini-os-0.5.0-x86_64.iso` | 5.017.600 byte, SHA256 `4999f5e10697bda8190d3c1ce4d29daabfa03f5550ae754038479ecb98bbeb83`, manifest con built_utc `2026-12-25T16:47:15Z` |
+| `target/x86_64-unknown-none/release/gemini-kernel` | 229.368 byte, entry `0xffffffff800076b0`, SHA256 `084c7944ef64e8e783d71376bb0edd4b74ac1a668d4e06f13d361b9b1fbda2ad` |
+| `build/gemini-disk-0.5.0.img` | 1.048.576 byte, SHA256 `30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58` |
+| `docs/images/terminal-0.5.0.png` | 23.870 byte, SHA256 `09c1e451906f7768cf3bb2032de2c666b78eb357a2e6648886ffd81d4c205fab` (da `build/screen-0.5.ppm`, 3.072.016 byte, SHA256 `5cae918433db9f2e5b6c875ccbd69eaae7d209775a96acba71e7231fc8c77ef9`) |
+| `build/logs/qemu-boot.log` | Log seriale boot A BIOS, 12.020 byte |
+| `build/logs/qemu-boot-reboot.log` | Log seriale boot B BIOS, 3.348 byte |
+| `build/logs/qemu-boot-uefi.log` | Log seriale boot A UEFI, 12.352 byte |
+| `build/logs/qemu-boot-uefi-reboot.log` | Log seriale boot B UEFI, 3.675 byte |
+
+## Log reali (estratto, boot A BIOS, ISO finale)
+
+Righe di boot e rete (dal log seriale):
 
 ```text
-[gemini] Serial COM1: 16550 UART, 115200 8N1, loopback passed
-[gemini] Limine handoff: Limine 12.12.0, protocol base revision 6
-[gemini] Kernel cmdline: gemini.mode=terminal
-[gemini] Firmware: x86 BIOS
-[gemini] Framebuffer: 1280x800, pitch 5120, 32 bpp RGB
-[gemini] HHDM: direct map offset 0xffff800000000000
-[gemini] Memory map: 17 regions, 253 MiB usable in 3 ranges
-[gemini] CPU: GDT loaded (CS=0x8), TSS active (TR=0x18)
-[gemini] CPU: IDT loaded (256 vectors, limit 4095)
-[gemini] PIC: 8259 remapped to vectors 32-47
-[gemini] PMM: bitmap, 64984 of 65352 frames free (253 MiB)
-[gemini] Paging: 64 pages mapped at 0xffffff0000000000 (own PT)
-[gemini] Heap: 256 KiB free-list, Vec/Box self-test OK (sum 5050, leaked 0 B)
-[gemini] APIC: LINT0 ExtINT unmasked (0x00008700) for PIC pass-through
-[gemini] Timer: PIT channel 0 at 100 Hz armed (divisor 11932)
-[gemini] Keyboard: PS/2 enabled on IRQ1, scancode set 1, ACK ok
-[gemini] Disk: ATA PIO primary master, QEMU HARDDISK, 2048 sectors (1024 KiB)
-[gemini] Interrupts: IF=1, #BP (int3) self-test passed, iretq resumed kernel
-[gemini] Timer: tick self-test passed (10 IRQ0 ticks)
-[gemini] Terminal: line editor ready (max 69 chars, history 16 entries)
-[gemini] Kernel: GEMINI-OS 0.4.0 x86_64, interrupts active
-GEMINI-OS:BOOT_OK version=0.4.0 arch=x86_64 mode=terminal
+[ OK ] Net: Intel e1000 82540EM, MAC 52:54:00:12:34:56, link up
+[ OK ] Terminal: line editor ready
+[ OK ] Net: DHCP 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s
 ```
 
-Prima la sequenza 0.3 invariata (tastiera, `help`, `mem`, `echo alpha beta`, `ticks`, `uptime`, `version`, cronologia con 8 voci, `clear`). Poi i comandi filesystem sul disco vuoto:
+Comandi di rete (output del terminale replicato su seriale):
 
 ```text
-[gemini] Console input: "disk"
-[terminal] ATA PIO primary master: QEMU HARDDISK, 2048 sectors (1024 KiB)
-[terminal] GemFS: not formatted (use 'format')
-[gemini] Console input: "ls"
-[terminal] ls: /: filesystem not formatted
-[gemini] Console input: "format"
-[terminal] GemFS: formatted, v1, 2048 blocks (1024 KiB), 2030 data blocks, 64 inodes
-[gemini] Console input: "format"
-[terminal] GemFS: already formatted; use 'format force' to erase it
-[gemini] Console input: "disk"
-[terminal] ATA PIO primary master: QEMU HARDDISK, 2048 sectors (1024 KiB)
-[terminal] GemFS v1: 2048 blocks (1024 KiB), 2030/2030 blocks free, 63/64 inodes free
-[gemini] Console input: "mkdir docs"
-[terminal] Created directory docs
-[gemini] Console input: "mkdir empty"
-[terminal] Created directory empty
-[gemini] Console input: "write docs/note.txt hello gemini os"
-[terminal] Wrote 15 bytes to docs/note.txt
-[gemini] Console input: "chmod 400 docs/note.txt"
-[terminal] Changed mode of docs/note.txt to 400
-[gemini] Console input: "write docs/note.txt blocked"
-[terminal] write: docs/note.txt: permission denied
-[gemini] Console input: "cat docs/note.txt"
-[terminal] hello gemini os
-[gemini] Console input: "ls docs"
-[terminal] ls docs: 1 entries
-[terminal]   -r--------    15 note.txt
-[gemini] Console input: "rmdir docs"
-[terminal] rmdir: docs: directory not empty
-[gemini] Console input: "rmdir empty"
-[terminal] Removed directory empty
-[gemini] Console input: "rm missing.txt"
-[terminal] rm: missing.txt: not found
-[gemini] Console input: "cat docs"
-[terminal] cat: docs: is a directory
-[gemini] Console input: "write locked.txt secret data"
-[terminal] Wrote 11 bytes to locked.txt
-[gemini] Console input: "chmod 000 locked.txt"
-[terminal] Changed mode of locked.txt to 000
-[gemini] Console input: "cat locked.txt"
-[terminal] cat: locked.txt: permission denied
-[gemini] Console input: "write tmp.txt temporary"
-[terminal] Wrote 9 bytes to tmp.txt
-[gemini] Console input: "rm tmp.txt"
-[terminal] Removed file tmp.txt
-[gemini] Console input: "chmod 600 locked.txt"
-[terminal] Changed mode of locked.txt to 600
-[gemini] Console input: "cat locked.txt"
-[terminal] secret data
-[gemini] Console input: "ls /"
-[terminal] ls /: 2 entries
-[terminal]   drwxr-xr-x    32 docs/
-[terminal]   -rw-------    11 locked.txt
-[gemini] Console input: "disk"
-[terminal] GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free
+[terminal] gemini> net
+[terminal] Network  : Intel e1000 82540EM, MAC 52:54:00:12:34:56, link up
+[terminal] IPv4     : 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (dhcp, lease 86400 s)
+[terminal] Traffic  : RX .. frames / .. bytes, TX .. frames / .. bytes, dropped ..
+[terminal] ARP      : .. entries, rx .., tx ..
+[terminal] Protocols: ICMP rx .. tx .., UDP rx .. tx .., TCP rx .. tx ..
+[terminal] Service  : HTTP on TCP 8080 (.. requests served)
+[terminal] Firewall : default allow, .. rules, allowed .., blocked ..
+
+[terminal] gemini> ping 10.0.2.2 3
+[terminal] PING 10.0.2.2: 24 data bytes
+[terminal] 24 bytes from 10.0.2.2: icmp_seq=1 ttl=255 time<10 ms
+[terminal] 24 bytes from 10.0.2.2: icmp_seq=2 ttl=255 time<10 ms
+[terminal] 24 bytes from 10.0.2.2: icmp_seq=3 ttl=255 time<10 ms
+[terminal] 3 sent, 3 received, 0% loss
+
+[terminal] gemini> dns example.com
+[terminal] DNS example.com -> 172.66.147.243 (A, TTL 207 s, via 10.0.2.3)
+
+[terminal] gemini> fetch 10.0.2.2 <porta> /index.html
+[terminal] Fetching http://10.0.2.2:<porta>/index.html ...
+[terminal] HTTP/1.0 200 OK (220 bytes in 2 segments)
+[terminal] GEMINI-OS fetch test payload 0.5.0
+
+[net] HTTP service: ... bytes sent to 10.0.2.2:<porta>
 ```
 
-Note sui numeri reali: la creazione di `docs` non occupa blocchi dati finché la directory è vuota; la prima voce in una directory (`docs/note.txt`, `locked.txt`) alloca un blocco da 512 byte per le voci. Per questo i blocchi usati sono 4 (blocco della root, blocco di `docs`, `note.txt`, `locked.txt`): 2030 − 4 = 2026 liberi. Gli inode usati sono 4 su 64 (root, `docs`, `note.txt`, `locked.txt`): 60 liberi. La dimensione mostrata per una directory è il segnaposto più alto delle voci (32 byte per voce): `docs/` mostra `32`. Dopo `clear`, il test ripete `disk`, `ls /`, `ls docs`, `cat docs/note.txt` per lo screenshot; poi 30 Invio e `ticks` finale (scrolling e terminale reattivo).
+Nota: IP e TTL della risposta DNS dipendono dal resolver del host e cambiano tra un'esecuzione e l'altra (in una esecuzione precedente: `104.20.23.154`, TTL 283 s). I numeri dei contatori nel log dipendono dalla sequenza esatta di pacchetti (incluso il ritentativo SYN di QEMU slirp). Contatori finali osservati nel boot A BIOS: `Traffic: RX 41 frames / 5675 bytes, TX 37 frames / 4451 bytes, dropped 1`; `ARP: 0 entries, rx 2, tx 2`; `Protocols: ICMP rx 3 tx 3, UDP rx 6 tx 6, TCP rx 30 tx 26`; `Service: HTTP on TCP 8080 (4 requests served)`; `Firewall: 1 rules, allowed 4, blocked 1`.
 
-### Log seriale — QEMU BIOS, boot B (`build/logs/qemu-boot-reboot.log`, estratto)
-
-Nuovo processo QEMU, stesso disco, nessun `format`:
+Firewall e configurazione (estratto):
 
 ```text
-[gemini] Kernel cmdline: gemini.mode=terminal
-[gemini] Firmware: x86 BIOS
-[gemini] Disk: ATA PIO primary master, QEMU HARDDISK, 2048 sectors (1024 KiB)
-[gemini] Kernel: GEMINI-OS 0.4.0 x86_64, interrupts active
-GEMINI-OS:BOOT_OK version=0.4.0 arch=x86_64 mode=terminal
-[gemini] Console input: "disk"
-[terminal] ATA PIO primary master: QEMU HARDDISK, 2048 sectors (1024 KiB)
-[terminal] GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free
-[gemini] Console input: "ls /"
-[terminal] ls /: 2 entries
-[terminal]   drwxr-xr-x    32 docs/
-[terminal]   -rw-------    11 locked.txt
-[gemini] Console input: "ls docs"
-[terminal] ls docs: 1 entries
-[terminal]   -r--------    15 note.txt
-[gemini] Console input: "cat docs/note.txt"
-[terminal] hello gemini os
-[gemini] Console input: "cat locked.txt"
-[terminal] secret data
-[gemini] Console input: "write docs/note.txt changed"
-[terminal] write: docs/note.txt: permission denied
-[gemini] Console input: "rmdir docs"
-[terminal] rmdir: docs: directory not empty
-[gemini] Console input: "write reboot.txt persisted after reboot"
-[terminal] Wrote 22 bytes to reboot.txt
-[gemini] Console input: "cat reboot.txt"
-[terminal] persisted after reboot
-[gemini] Console input: "disk"
-[terminal] GemFS v1: 2048 blocks (1024 KiB), 2025/2030 blocks free, 59/64 inodes free
+[terminal] gemini> fw block tcp 8080
+[terminal] Firewall: rule added (block tcp 8080)
+[terminal] gemini> fw allow tcp 8080
+[terminal] Firewall: rule added (allow tcp 8080)
+[terminal] gemini> fw
+[terminal] Firewall: default allow, 1 rules, allowed 2, blocked 1
+[terminal] gemini> netconfig 10.0.2.16 255.255.255.0 10.0.2.2 10.0.2.3
+[terminal] IPv4: 10.0.2.16/24 gateway 10.0.2.2 dns 10.0.2.3 (static, lease 0 s)
+[terminal] gemini> dhcp
+[terminal] DHCP: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s
 ```
 
-Il boot B dimostra la persistenza reale su disco: contenuto dei file, directory, permessi (`0400` su `docs/note.txt`, `0600` su `locked.txt`), rifiuto di scrittura per permesso, directory non vuota e contatori dei blocchi/inode. Dopo il riavvio una nuova scrittura (`reboot.txt`, 22 byte) riesce e i contatori scendono a 2025 blocchi e 59 inode liberi.
-
-### Log seriale — QEMU UEFI (`build/logs/qemu-boot-uefi.log` e `-reboot.log`, righe chiave)
+Risultato finale:
 
 ```text
-[gemini] Firmware: EFI64
-[gemini] Memory map: 33 regions, 466 MiB usable in 9 ranges
-[gemini] PMM: bitmap, 119304 of 130679 frames free (466 MiB)
-[gemini] APIC: LINT0 ExtINT unmasked (0x00000700) for PIC pass-through
-[gemini] Disk: ATA PIO primary master, QEMU HARDDISK, 2048 sectors (1024 KiB)
-[gemini] Kernel: GEMINI-OS 0.4.0 x86_64, interrupts active
-GEMINI-OS:BOOT_OK version=0.4.0 arch=x86_64 mode=terminal
-[terminal] GemFS: not formatted (use 'format')
-[terminal] GemFS: formatted, v1, 2048 blocks (1024 KiB), 2030 data blocks, 64 inodes
-[terminal] GemFS: already formatted; use 'format force' to erase it
-[terminal] GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free
-[terminal] GemFS v1: 2048 blocks (1024 KiB), 2025/2030 blocks free, 59/64 inodes free
-[terminal] persisted after reboot
+RESULT: QEMU boot test PASSED [bios] (0.5.0, x86_64, 126 checks + keyboard + terminal + filesystem + networking + persistence)
 ```
 
-Anche in UEFI il test esegue due avvii con lo stesso disco e supera 92 controlli + tastiera + terminale + filesystem + persistenza. Il test UEFI usa `-machine pc` con OVMF (pflash) e disco IDE primary master.
+### Boot UEFI
 
-### Controlli automatici (uguali per BIOS e UEFI, 92 voci)
+Stesso script con OVMF 4M: righe `Net: Intel e1000 82540EM...` e DHCP reali, `ping`, `dns`, `fetch` `200 OK`, `fw block/allow`, `netconfig`/`dhcp`, `curl` del host verso il servizio, boot B con rete. Risultato:
 
-**Boot A (log A):** `GEMINI-OS:BOOT_OK version=0.4.0 arch=x86_64 mode=terminal`, handoff Limine con base revision 6, cmdline `gemini.mode=terminal`, firmware atteso, loopback COM1, framebuffer 32 bpp RGB, HHDM, memory map con MiB utilizzabili, GDT/TSS (`CS=0x8`, `TR=0x18`), IDT, rimappatura PIC, pass-through APIC LINT0, PMM, paging 64 pagine a `0xffffff0000000000`, heap con self-test 5050/0 B, PIT 100 Hz (divisore 11932), tastiera PS/2 attiva con ACK, riga `Disk: ATA PIO primary master, QEMU HARDDISK, 2048 sectors (1024 KiB)`, `#BP` con `iretq`, self-test 10 tick, `Terminal: line editor ready (max 69 chars, history 16 entries)`, kernel 0.4.0 con interrupt attivi; input `gemini` con messaggio di comando sconosciuto; `help` (prima riga, due righe filesystem, riga di editing), `mem`, `echo alpha beta`, `ticks`, `uptime`, `version` con `GEMINI-OS 0.4.0 (x86_64, bare-metal, no_std)`, `History: 8 entries (oldest first)` e voce `4  echo alpha beta`, `clear` con `Screen cleared.`; filesystem: `Disk` nel comando `disk`, `GemFS: not formatted (use 'format')`, `ls: /: filesystem not formatted`, `GemFS: formatted, v1, 2048 blocks (1024 KiB), 2030 data blocks, 64 inodes`, rifiuto del secondo `format`, contatori `2030/2030` e `63/64`, `Created directory docs`, `Created directory empty`, `Wrote 15 bytes to docs/note.txt`, `Changed mode of docs/note.txt to 400`, `write: docs/note.txt: permission denied`, `hello gemini os`, `ls docs: 1 entries`, `-r--------    15 note.txt`, `rmdir: docs: directory not empty`, `Removed directory empty`, `rm: missing.txt: not found`, `cat: docs: is a directory`, `Wrote 11 bytes to locked.txt`, `Changed mode of locked.txt to 000`, `cat: locked.txt: permission denied`, `Wrote 9 bytes to tmp.txt`, `Removed file tmp.txt`, `Changed mode of locked.txt to 600`, `secret data`, `ls /: 2 entries`, `drwxr-xr-x    32 docs/`, `-rw-------    11 locked.txt`, contatori `2026/2030` e `60/64`.
+```text
+RESULT: QEMU boot test PASSED [uefi] (0.5.0, x86_64, 126 checks + keyboard + terminal + filesystem + networking + persistence)
+```
 
-**Boot B (log B):** `BOOT_OK` 0.4.0, firmware atteso, contatori `2026/2030` e `60/64`, `ls /: 2 entries`, `drwxr-xr-x    32 docs/`, `-rw-------    11 locked.txt`, `ls docs: 1 entries`, `-r--------    15 note.txt`, `hello gemini os`, `secret data`, `write: docs/note.txt: permission denied`, `rmdir: docs: directory not empty`, `Wrote 22 bytes to reboot.txt`, `persisted after reboot`, contatori `2025/2030` e `59/64`.
+### Avvio headless (`run-qemu.sh`)
 
-**Assenze in entrambi i log:** `GEMINI-OS:PANIC`, `GEMINI-OS:BOOT_FAIL`, `WARN:`, `loopback FAILED`. Il test verifica inoltre i flag `boot_a_ok`, `boot_b_ok`, `keyboard_ok`, `edit_ok`, `nav_ok`, `commands_ok`, `history_ok`, `clear_ok`, `fs_ok`, `perm_ok`, `scroll_ok`, `persist_ok`.
+`timeout 8 ./scripts/run-qemu.sh` (log `build/logs/run-qemu-0.5.log`): il kernel arriva a `BOOT_OK version=0.5.0`, stampa le righe `Net:` (NIC e DHCP), monta la console nel framebuffer e resta in attesa di input; il comando termina con uscita 124 perché il timeout interrompe QEMU (atteso).
 
-### Sequenza di input nel test QEMU
+### Screenshot
 
-Il test avvia QEMU con `-monitor telnet:127.0.0.1:<porta>,server=on,wait=off` (porta casuale; `QEMU_MONITOR_PORT` per forzarla) e invia comandi `sendkey` tramite `/dev/tcp` di bash. Il disco di test viene ricreato vuoto con `truncate -s 1048576`.
+`docs/images/terminal-0.5.0.png` è stato ricavato da `build/screen-0.5.ppm` (dump QEMU 1280x800x32) con conversione in PNG ed è stato ispezionato visivamente: header `GEMINI-OS Terminal v0.5.0`, output di `disk`, `ls /`, `ls docs`, `cat docs/note.txt`, `net` (MAC, IP DHCP, contatori, servizio HTTP, firewall) e `ping 10.0.2.2 1` con risposta reale, footer `Milestone 0.5 | e1000 | TCP/IP stack | HTTP :8080 | GemFS v1 | ATA PIO`, cursore lime. Lo screenshot mostra solo output reale del kernel; i contatori sono quelli del momento della cattura.
 
-**Boot A:**
+## Problemi incontrati e risolti
 
-1. attende `GEMINI-OS:BOOT_OK`;
-2. `g e m i n i x`, `backspace`, `ret` → `Console input: "gemini"` e comando sconosciuto;
-3. `h l p`, `left`, `left`, `e`, `ret` → `help` (freccia sinistra e inserimento in mezzo);
-4. `e l p`, `home`, `h`, `end`, `ret` → di nuovo `help` (Home, End);
-5. `mem`, `echo alpha beta`, `ticks`, `uptime`, `version` + Invio → output reali nel log;
-6. `up`, `ret` → riesegue `version`; poi `up`, `up`, `down`, `down`, `history`, `ret` → elenco di 8 voci;
-7. `clear` + Invio; poi `help`, `mem`, `uptime` sulla schermata pulita;
-8. filesystem: `disk`, `ls`, `format`, `format` (rifiutato), `disk`, `mkdir docs`, `mkdir empty`, `write docs/note.txt hello gemini os`, `chmod 400 docs/note.txt`, `write docs/note.txt blocked`, `cat docs/note.txt`, `ls docs`, `rmdir docs`, `rmdir empty`, `rm missing.txt`, `cat docs`, `write locked.txt secret data`, `chmod 000 locked.txt`, `cat locked.txt`, `write tmp.txt temporary`, `rm tmp.txt`, `chmod 600 locked.txt`, `cat locked.txt`, `ls /`, `disk`;
-9. `clear`; poi `disk`, `ls /`, `ls docs`, `cat docs/note.txt`; se `GEMINI_SCREENSHOT` è impostato esegue `screendump`;
-10. 30 `ret` (30 righe vuote oltre le 45 righe della griglia) e poi `ticks` + Invio → seconda riga `Ticks:` (scrolling e terminale ancora reattivo).
+- **Nessuna NIC nel guest:** `run-qemu.sh` usava `-nic none`. Risolto aggiungendo rete utente con `hostfwd` e `-device e1000`. Senza NIC il kernel logga `[INFO] Net: no e1000 NIC found` e continua a funzionare (percorso non coperto dal test automatico).
+- **`failed to find romfile "efi-e1000.rom"`:** QEMU 8.2.2 in questo ambiente non trova il ROM iPXE della e1000. Risolto con `romfile=` vuoto nell'argomento `-device` (nessuna opzione ROM, il driver non usa iPXE).
+- **Checksum e maschera subnet:** due errori nei test host durante lo sviluppo (valore atteso del checksum di esempio e calcolo broadcast). Corretti nel codice/test prima della build finale.
+- **Doppio "HTTP" nel messaggio di `fetch` e `Content-Length` errato:** corretti; la risposta del servizio e il messaggio di `fetch` sono verificati dal test QEMU.
+- **`curl` del host dopo `fw block`:** il `curl` non riceve risposta e va in timeout (nessun RST dal guest). Dopo `fw allow` QEMU slirp può ritrasmettere il SYN bloccato e completare una connessione in più: i contatori finali mostrano 4 richieste servite con 3 `curl` riusciti. Il test controlla i flag di blocco/allow e non il numero esatto di richieste.
+- **`dns example.com` dipende dal host:** la risposta arriva dal resolver del host tramite il DNS di slirp (`10.0.2.3`). Se il host non ha DNS la risoluzione fallisce: il test controlla la forma della risposta (`DNS example.com ->` e `(A, TTL`) e accetta IP/TTL variabili.
 
-**Boot B (nuovo processo QEMU, stesso disco, nessun `format`):**
+## Non eseguito
 
-1. attende `GEMINI-OS:BOOT_OK`;
-2. `disk`, `ls /`, `ls docs`, `cat docs/note.txt`, `cat locked.txt`, `write docs/note.txt changed` (deve fallire), `rmdir docs` (deve fallire), `write reboot.txt persisted after reboot`, `cat reboot.txt`, `disk`.
+- **VirtualBox**: assente in questo ambiente. La ISO non è stata avviata in VirtualBox e la NIC e1000 emulata da VirtualBox non è stata provata.
+- **Hardware x86_64 reale** e **NIC Intel e1000 reale**: non verificati.
+- **Raspberry Pi 1 / ARMv6**: non implementato, nessuna immagine o test.
+- **CI GitHub Actions**: workflow aggiornato per 0.5.0; l'esecuzione su GitHub non è osservata da questo ambiente (la PR #1 risulta in attesa di check).
+- **TLS/HTTPS, IPv6, frammentazione IP, UDP applicativo, DHCP renew, DNS oltre A, `fetch` HTTP/1.0 oltre il caso semplice, TCP multi-connessione, firewall con stato/in uscita**: non implementati, quindi non testati.
+- **Comandi `fw remove`, errori di sintassi dei comandi rete, `ping`/`fetch` con nomi DNS, timeout ARP/DNS/DHCP, boot senza NIC, contemporaneità di client e server**: non coperti dal test QEMU (solo test host parziali di protocollo).
+- **QEMU con reti isolate/tap, più guest, inoltro UDP**: non testato.
+- **Desktop grafico**: non esiste ancora.
 
-Nota: la freccia destra e Delete sono coperte dai test host (decoder PS/2 e `LineEditor`), ma non dalla sequenza QEMU. Il tasto Invio del tastierino e gli altri simboli sono coperti dai test host del decoder.
-
-### Schermata del terminale
-
-`screendump` QEMU (BIOS, 1280x800, `-vga std`) → `build/screen-0.4.ppm` → `docs/images/terminal-0.4.0.png` (13.278 byte, SHA256 `1430a2d7c66a5f295a7f9826c992941997ff4091dc516169266ffc043bb2e3e9`). Ispezionata visivamente: header `GEMINI-OS v0.4.0` con logo e etichetta `TERMINAL | x86_64`, banner `GEMINI-OS terminal - type 'help' for commands`, output di `disk` (`ATA PIO primary master: QEMU HARDDISK, 2048 sectors (1024 KiB)` e `GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free`), `ls /` (`docs/` con `drwxr-xr-x`, `locked.txt` con `-rw-------`), `ls docs` (`note.txt` con `-r--------`), `cat docs/note.txt` (`hello gemini os`), prompt `gemini> ` con cursore lime, footer `Milestone 0.4 | terminal | GemFS v1 | ATA PIO | PIT 100 Hz | PS/2 IRQ1`. Tutte le righe stanno nella griglia 78x45 senza andare a capo. Non è un desktop e non contiene dati inventati.
-
-### `run-qemu.sh` (headless)
-
-Eseguito con `timeout 8 ./scripts/run-qemu.sh` in assenza di display: lo script ha allegato `build/gemini-disk-0.4.0.img` come primary master e il log ha mostrato `[gemini] Disk: ATA PIO primary master, QEMU HARDDISK, 2048 sectors (1024 KiB)` e `GEMINI-OS:BOOT_OK version=0.4.0 arch=x86_64 mode=terminal`; uscita 124 (timeout richiesto, il kernel resta nel loop interattivo). La modalità con finestra grafica non è stata provata (nessun display nell'ambiente). Dopo l'esecuzione l'immagine disco è rimasta vuota (SHA256 invariato).
-
-## Problemi incontrati e risolti durante lo sviluppo
-
-1. **Test ATA con esadecimale sbagliato.** Il test dei registri LBA28 usava `0x0ABC_DEF` aspettandosi `drive = 0xEA`; quel valore è in realtà `0x00AB_CDEF` (6 cifre esadecimali significative), quindi il nibble alto è 0 e `drive` è `0xE0`. Corretto il caso di prova in `0x0A_BC_DE_F0` con attese `0xEA`, `0xF0`, `0xDE`, `0xBC`.
-2. **Clippy: test prima di altri item.** In `drivers/ata-pio/src/lib.rs` il modulo `tests` era prima di `AtaDrive`: spostato in `drivers/ata-pio/src/tests.rs` con `#[cfg(test)] mod tests;`. In `gemini-fs`, Clippy ha richiesto `*b"rwxrwxrwx"` e `(MIN_BLOCKS..=MAX_BLOCKS).contains(&block_count)`.
-3. **Conteggio blocchi liberi nei test GemFS.** I primi test si aspettavano che il primo file occupasse solo i propri blocchi; in realtà la voce nella directory root alloca anche il primo blocco della directory (512 byte). Attese corrette (per esempio `free0 - 3` per un file da 1024 byte nella root vuota) e verificato che non ci siano perdite dopo scritture fallite.
-4. **Dimensione delle directory.** Il test QEMU si aspettava `0` come dimensione di `docs/`; GemFS memorizza in `size` il segnaposto più alto delle voci (32 byte per voce), quindi `ls /` mostra `32 docs/`. Corretta l'attesa del test (comportamento documentato), non il filesystem.
-5. **Script QEMU senza CD-ROM.** La prima versione riscritta dello script ometteva `-cdrom "$ISO" -boot d`: QEMU partiva dal disco vuoto e il log seriale restava vuoto. Aggiunti i due argomenti alla base di `QEMU_ARGS`.
-6. **Righe troppo lunghe nella console 78x45.** La riga di stato GemFS andava a capo a metà parola nello screenshot. Output compatto (`GemFS v1: ... 2026/2030 blocks free, 60/64 inodes free`), messaggio `already formatted` più corto e `help` diviso in due righe filesystem; aggiornati i controlli del test e rigenerato screenshot.
-
-## Non eseguito (nessuna dichiarazione di riuscita)
-
-- **VirtualBox**: non installato nell'ambiente; nessun avvio della ISO in VirtualBox (BIOS o UEFI), nessuna prova della ISO con disco VirtualBox.
-- **Hardware x86_64 reale**: nessuna prova su PC fisico, nessun disco ATA reale (solo disco IDE emulato da QEMU su `-machine pc`).
-- **Raspberry Pi 1 / ARMv6**: non implementato; nessun kernel ARMv6, nessuna immagine microSD, nessun test su hardware o emulazione ARM.
-- **Freccia destra e Delete in QEMU**: decodifica ed editing coperti solo dai test host, non dalla sequenza `sendkey`.
-- **`format force`**: il rifiuto di `format` su disco formattato è testato in QEMU; l'azzeramento con `format force` è coperto solo indirettamente dai test host di `GemFS::format` (nuova formattazione su disco già usato), non da un comando nel test QEMU.
-- **Casi limite del terminale filesystem**: `ls` su directory vuota, `chmod` con modo non valido o mancante, `mkdir` con path profondi, `rmdir` con successo su una directory, `rm` di una directory, errori `name too long`, `invalid name or path`, `path too deep`, `no space left on device`, `file too large`, superblock corrotto e disco pieno non sono forzati nel test QEMU; i casi corrispondenti sono coperti dai test host di `gemini-fs` dove applicabile.
-- **ATA**: IRQ14, DMA, LBA48, ATAPI/CD-ROM, dischi slave/secondari e più dischi non sono implementati né testati; nessuna prova su controller IDE/SATA/AHCI reali.
-- **Persistenza anomala**: nessun test di spegnimento durante una scrittura, crash o corruzione indotta sul disco reale (i test host coprono superblocco e puntatori di blocco corrotti in memoria); GemFS non ha journal.
-- **Esecuzione di programmi esterni, quoting, pipe, redirezione**: non implementati; il terminale esegue solo i comandi built-in.
-- **Panic handler ed eccezioni fatali**: la schermata e il marker `GEMINI-OS:PANIC` sono compilati, ma nessun test automatico provoca un'eccezione fatale o un panico; solo `int3` (`#BP`) è esercitato.
-- **NMI e double fault con stack IST**: configurati in GDT/TSS ma non provocati.
-- **APIC timer, IPI, IOAPIC, SMP**: non implementati (si usa PIC + PIT).
-- **Layout tastiera diverso da US** e **tastiere USB HID**: non supportati.
-- **GitHub Actions**: il workflow `.github/workflows/ci.yml` è aggiornato ma non è stato eseguito su GitHub durante questa sessione; gli stessi comandi sono stati eseguiti localmente come sopra.
-- **KVM**: QEMU ha girato senza accelerazione KVM; non è stata misurata la velocità del boot né del disco.
-- **Finestra grafica di `run-qemu.sh`**: nessun display nell'ambiente.
-
-## Riproduzione
+## Come riprodurre
 
 ```bash
-# prerequisiti: Rust (rustup), qemu-system-x86, xorriso, build-essential, curl, ovmf
-cargo fmt --all -- --check
-cargo clippy --workspace --exclude gemini-kernel --all-targets --locked -- -D warnings
-cargo clippy -p gemini-kernel --target x86_64-unknown-none --locked -- -D warnings
-cargo test --workspace --exclude gemini-kernel --locked
+export PATH="$HOME/tools/bin:$HOME/.cargo/bin:$PATH"   # se la toolchain non è già nel PATH
+cargo fmt --all --check
+cargo clippy --workspace --exclude gemini-kernel --all-targets --locked --offline -- -D warnings
+cargo clippy -p gemini-kernel --target x86_64-unknown-none --locked --offline -- -D warnings
+cargo test --workspace --exclude gemini-kernel --locked --offline
 ./scripts/build-iso.sh
-./scripts/make-disk.sh
-./tests/boot_qemu.sh
-./tests/boot_qemu.sh uefi
-GEMINI_SCREENSHOT=build/screen-0.4.ppm ./tests/boot_qemu.sh   # screenshot opzionale
-ffmpeg -y -i build/screen-0.4.ppm docs/images/terminal-0.4.0.png
+bash -n scripts/*.sh tests/*.sh
+GEMINI_SCREENSHOT=build/screen-0.5.ppm ./tests/boot_qemu.sh
+OVMF_CODE="$HOME/tools/sysroot/usr/share/OVMF/OVMF_CODE_4M.fd" \
+OVMF_VARS="$HOME/tools/sysroot/usr/share/OVMF/OVMF_VARS_4M.fd" \
+  ./tests/boot_qemu.sh uefi
 ```
 
-I log completi e i manifest sono prodotti in `build/` (non versionato): `build/logs/qemu-boot.log`, `build/logs/qemu-boot-reboot.log`, `build/logs/qemu-boot-uefi.log`, `build/logs/qemu-boot-uefi-reboot.log`. Il test richiede `bash` con `/dev/tcp` (supportato da bash su Ubuntu) e una porta TCP locale libera per il monitor QEMU.
+Requisiti aggiuntivi per i test QEMU 0.5: `python3` (server HTTP locale) e `curl` (prova del servizio 8080). Le porte sono scelte a caso in `20000..60000`; si possono forzare con `GEMINI_HOSTFWD_PORT` e `GEMINI_HTTP_PORT`. Output dei test in `build/test-0.5-bios.out` e `build/test-0.5-uefi.out`, log seriali in `build/logs/`. Il flusso CI (`.github/workflows/ci.yml`) esegue gli stessi passi su `ubuntu-24.04` e pubblica ISO, manifest, screenshot (`terminal-0.5.0.png`) e log di boot A/B. La CI GitHub non è stata osservata in questo ambiente.

@@ -8,12 +8,21 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 | **0.2** | Memoria (allocatore, PMM/paging), GDT/IDT, interrupt, timer, seriale, framebuffer, tastiera | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
 | **0.3** | Terminale e input (terminale interattivo, driver tastiera, modalità terminale) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
 | **0.4** | Filesystem e storage (driver disco, filesystem, permessi, test) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
-| **0.5** | Networking e servizi (stack TCP/IP, configurazione, servizi, firewall) | Pianificato — non implementato |
+| **0.5** | Networking e servizi (stack TCP/IP, configurazione, servizi, firewall) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox, NIC reale e hardware reale **non verificati** |
 | **0.6** | Assistente AI: servizio userspace separato, Ollama e Gemini, provider selector, streaming, cronologia, segreti protetti | Pianificato — solo progetto in [AI.md](AI.md) |
 | **0.7** | Desktop grafico moderno: tema scuro, lime/viola, finestre, taskbar, terminale, file manager, impostazioni, monitor di sistema, AI Assistant; UI leggera per hardware limitato | Pianificato — non implementato |
 | **0.8** | Porting ARMv6 Raspberry Pi 1 Model B/B+: kernel ARM1176JZF-S/ARMv6ZK, immagine microSD `.img`, test | Pianificato — solo analisi in [RASPBERRY_PI_1.md](RASPBERRY_PI_1.md) |
 | **0.9** | Installer e immagini distribuite (ISO, disco virtuale, microSD) con checksum | Pianificato — non implementato |
 | **1.0** | Release stabile solo dopo tutti i test previsti | Non raggiunto |
+
+## Dettaglio 0.5.0 (fatto)
+
+- Driver Intel e1000 82540EM (`drivers/e1000`, crate `gemini-e1000`, 6 test host; driver kernel in `kernel/src/net/e1000.rs`): scansione PCI (porte `0xCF8`/`0xCFC`, vendor `0x8086`, device `0x100E`, memory space + bus master), BAR0 MMIO da 128 KiB mappato in una finestra uncached dedicata (`0xffffff0020000000`, 32 pagine con PWT+PCD), reset, MAC da RAL/RAH con fallback EEPROM, ring RX da 32 descrittori e TX da 16 con buffer in frame PMM raggiunti via HHDM, interrupt mascherati (`IMC=0xFFFFFFFF`), polling. In QEMU: MAC `52:54:00:12:34:56`, link up.
+- Stack IPv4 reale (`crates/gemini-net`, 14 test host): Ethernet II, ARP con cache da 8 voci e risposta alle richieste, IPv4 senza frammentazione, ICMP echo request/reply, UDP, TCP con checksum pseudo-header, DHCP client, DNS A con compressione nomi, firewall a regole (max 8, default allow, prima regola corrispondente).
+- Kernel (`kernel/src/net/`): DHCP automatico al boot (`DISCOVER`/`OFFER`/`REQUEST`/`ACK`, lease 86400 s, IP `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`), configurazione statica con `netconfig`, `ping` ICMP reale verso gateway/nomi, `dns` con risoluzione A, `fetch` HTTP/1.0 su TCP, servizio HTTP/1.0 in-guest sulla porta 8080 con corpo reale (versione, MAC, IP, contatori), firewall in ingresso per la porta 8080 con contatori. `net::poll()` gira nel main loop a ogni tick e nei cicli di attesa dei comandi.
+- Comandi del terminale: `net`, `netconfig IP MASK GATEWAY DNS`, `dhcp`, `ping HOST [COUNT]`, `dns NAME`, `fetch HOST PORT PATH`, `fw [block|allow|remove] tcp|udp PORT`; `help` aggiornato (prima riga invariata). Riga di boot `Net: Intel e1000 82540EM, MAC ..., link up` e `Net: DHCP ..., lease 86400 s`.
+- Script e test: `scripts/run-qemu.sh` con `-netdev user,id=n0,hostfwd=...` e `-device e1000,netdev=n0,romfile=`; `tests/boot_qemu.sh` con rete utente, server HTTP locale `python3` per `fetch`, `curl` host verso il servizio 8080, test firewall block/allow, `netconfig`/`dhcp` e verifica rete al secondo avvio. BIOS e UEFI: **126 controlli** + tastiera + terminale + filesystem + rete + persistenza.
+- 112 test host totali (92 precedenti + 14 `gemini-net` + 6 `gemini-e1000`); screenshot `docs/images/terminal-0.5.0.png`; documentazione, CI e CHANGELOG aggiornati. VirtualBox, NIC reale e hardware reale restano non verificati.
 
 ## Dettaglio 0.4.0 (fatto)
 
@@ -52,12 +61,12 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 - Test automatico QEMU con timeout e log seriale: BIOS e UEFI superati.
 - CI, documentazione e modulo AI/Raspberry Pi solo come progetto (nessuna implementazione finta).
 
-## Prossima attività (0.5)
+## Prossima attività (0.6)
 
-1. Networking e servizi: stack TCP/IP reale, configurazione di rete (indirizzo, maschera, gateway), driver di rete per QEMU (per esempio virtio-net o e1000) e test host della logica di protocollo.
-2. Servizi di base e firewall con regole per protocollo/porta/indirizzo; nessun servizio esposto di default.
-3. Integrazione con il terminale: comandi di rete reali con output derivato dallo stack (senza schermate finte).
-4. Test QEMU con rete utente/isolata e log reali; aggiornare test, compatibilità, architettura, sicurezza e CHANGELOG. VirtualBox, hardware reale e Pi 1 restano non verificati.
+1. Progettare e implementare il servizio AI userspace separato dal kernel (`services/ai-service/`), con provider Ollama e Google Gemini: client HTTP nel servizio (TLS per Gemini, sempre con verifica certificati), selettore provider, streaming, cronologia.
+2. Rendere utilizzabile lo stack di rete 0.5 dal servizio (oggi è solo nel kernel, senza userspace né syscall): definire con il scheduler/syscall il percorso di rete per i processi.
+3. Segreti: nessuna chiave hardcoded; chiave `GEMINI_API_KEY` da ambiente o archivio protetto, redazione nei log, consenso remoto esplicito, nessun fallback silenzioso.
+4. Test con server mock HTTP/HTTPS (senza segreti in CI) e, fuori CI, con Ollama reale su rete locale; aggiornare test, compatibilità, architettura, sicurezza e CHANGELOG. VirtualBox, hardware reale e Pi 1 restano non verificati.
 
 ## Criteri di uscita per ogni milestone
 

@@ -5,12 +5,46 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 ## [Unreleased]
 
 ### Planned
-- 0.5: networking e servizi
 - 0.6: servizio AI userspace per Ollama e Google Gemini
 - 0.7: desktop grafico
 - 0.8: port ARMv6 Raspberry Pi 1
 - 0.9: installer e immagini distribuite
 - 1.0: release stabile solo dopo tutti i test previsti
+
+## [0.5.0] - 2026-12-25
+
+Quinto milestone: networking e servizi. Driver Intel e1000 82540EM con DMA e polling, stack IPv4 reale (Ethernet, ARP, ICMP, UDP, TCP, DHCP, DNS, firewall), configurazione DHCP e statica, servizio HTTP/1.0 in-guest sulla porta 8080, client HTTP `fetch` e comandi di rete nel terminale. Verificato in QEMU BIOS e UEFI con rete utente e1000; VirtualBox, NIC reale e hardware reale restano non verificati.
+
+### Added
+- Nuovo crate `drivers/e1000` (`gemini-e1000`, `no_std`, 6 test host): costanti dei registri e dei bit (CTRL, STATUS, EERD, RCTL, TCTL, TIPG, MAC RAL/RAH, MTA, ring RX/TX), descrittori legacy `RxDesc`/`TxDesc` da 16 byte, helper per MAC da word EEPROM, validazione MAC, RAL/RAH, valori di controllo e comando TX.
+- Nuovo crate `crates/gemini-net` (`gemini-net`, `no_std`, senza allocazioni, 14 test host): Ethernet II, ARP con cache a 8 voci e sostituzione round-robin, IPv4 (header 20 byte, checksum RFC 1071, rifiuto frammenti e TTL 0), ICMP echo, UDP, TCP (flag, numeri di sequenza, checksum pseudo-header, finestra 4096), DHCP (costruzione DISCOVER/REQUEST, parsing OFFER/ACK con opzioni 53/54/1/3/6/51), DNS (query A con RD, parsing risposta con compressione nomi e salto CNAME, RCODE), firewall a regole (massimo 8, prima regola corrispondente, default allow, contatori allowed/blocked).
+- Kernel 0.5: `arch/x86_64/port.rs` aggiunge `inl`/`outl`; `kernel/src/pci.rs` scansiona i bus PCI 0..15 con meccanismo #1 (`0xCF8`/`0xCFC`), trova Intel `8086:100E`, abilita memory space e bus master e legge BAR0; `kernel/src/net/e1000.rs` mappa il BAR MMIO da 128 KiB a `0xffffff0020000000` (32 pagine uncached PWT+PCD), esegue reset, legge il MAC (RAL/RAH, fallback EEPROM), prepara ring RX (32 descrittori, 32 buffer) e TX (16 descrittori, 16 buffer) in frame PMM via HHDM, maschera gli interrupt (`IMC=0xFFFFFFFF`) e fa polling di ricezione e trasmissione con DMA.
+- Stack di rete nel kernel (`kernel/src/net/mod.rs`): DHCP client automatico al boot (broadcast, xid, OFFER → REQUEST → ACK, fallback gateway/DNS al server id), comando `dhcp` e configurazione statica `netconfig IP MASK GATEWAY DNS`; ARP request/reply con cache; `ping HOST [COUNT]` con ICMP echo reale (id `0x4745`, 24 byte di dati, TTL e tempo in tick); `dns NAME` con query A; `fetch HOST PORT PATH` con TCP attivo e HTTP/1.0; servizio HTTP/1.0 su TCP 8080 (listen, SYN/SYN-ACK/ACK, richiesta fino a `\r\n\r\n`, risposta `200 OK` con `Content-Length` e corpo reale: versione, MAC, IP/maschera, gateway, DNS, contatori RX/TX e richieste servite, FIN); firewall in ingresso per la porta 8080 con `fw [block|allow|remove] tcp|udp PORT`; contatori RX/TX per frame, byte, protocolli, drop, ARP, firewall e richieste HTTP. `net::poll()` viene chiamato nel main loop a ogni risveglio del timer e nei cicli di attesa dei comandi.
+- Comandi del terminale: `net` (NIC/MAC/link, IPv4, traffico, ARP, protocolli, servizio HTTP, firewall), `netconfig`, `dhcp`, `ping`, `dns`, `fetch`, `fw`; `help` ha due nuove righe di rete (le righe 0.3/0.4 restano). Riga di boot `Net: Intel e1000 82540EM, MAC 52:54:00:12:34:56, link up` e `Net: DHCP 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s` (o `[INFO]` se manca la NIC o il DHCP fallisce).
+- Script `scripts/run-qemu.sh`: rete utente QEMU `-netdev user,id=n0,hostfwd=tcp:127.0.0.1:<porta>-:8080` (porta host da `GEMINI_HOSTFWD_PORT`, default 18080) e NIC `-device e1000,netdev=n0,romfile=` (il `romfile=` vuoto evita la dipendenza dal ROM iPXE `efi-e1000.rom`, assente in alcune installazioni QEMU).
+- Test QEMU 0.5 esteso (BIOS e UEFI, due avvii con lo stesso disco): rete utente e1000 con `hostfwd` casuale sulla 8080, server HTTP locale `python3` su `127.0.0.1` servito a `build/http-root/index.html`, `curl` del host verso il servizio del guest, sequenza `net`, `ping 10.0.2.2 3`, `dns example.com`, `fetch 10.0.2.2 <porta> /index.html`, `fw block tcp 8080` (curl fallisce), `fw allow tcp 8080` (curl riesce), `fw`, `netconfig`, `dhcp`, secondo `net`, nuova `net` e `ping` per lo screenshot, boot B con `net` e `ping 10.0.2.2 1`; 126 controlli + tastiera + terminale + filesystem + rete + persistenza. Aggiunti helper `pick_port`, `cleanup_all`/`stop_http` e `check_cond`; nuove variabili `GEMINI_HOSTFWD_PORT` e `GEMINI_HTTP_PORT`.
+- Screenshot reale della schermata 0.5.0 in `docs/images/terminal-0.5.0.png` (1280x800, 23.870 byte) con `disk`, `ls`, `cat`, `net` e `ping`.
+- 20 nuovi test host (totale 112: allocatore 8, ATA 6, framebuffer 17, GemFS 17, tastiera 7, memoria 16, `gemini-net` 14, `gemini-e1000` 6, PIT 3, seriale 3, shell 15).
+
+### Changed
+- Versione del workspace portata a 0.5.0; voce Limine `GEMINI-OS 0.5.0 (x86_64, terminal)`; footer della console `Milestone 0.5 | e1000 | TCP/IP stack | HTTP :8080 | GemFS v1 | ATA PIO`. `Cargo.lock` aggiornato con i due nuovi crate.
+- Il kernel esegue `net::init()` (scansione PCI e bring-up NIC) prima di smascherare IRQ0/IRQ1, poi il DHCP dopo lo `sti` e il self-test del timer, prima della riga `Terminal: line editor ready`; il main loop chiama `net::poll()` dopo `sti; hlt`.
+- Aggiornati CHANGELOG, README IT/EN, roadmap, compatibilità, architettura, build, test, sicurezza, troubleshooting, VirtualBox, note AI/Raspberry Pi e CI (artefatto `gemini-os-0.5.0-x86_64-iso`, log di entrambi gli avvii).
+
+### Verified
+- `cargo fmt --check`, `cargo clippy -D warnings` (host e kernel), 112 test host superati (di cui 14 `gemini-net` e 6 `gemini-e1000`), build kernel + ISO.
+- Boot QEMU BIOS: `RESULT: QEMU boot test PASSED [bios] (0.5.0, x86_64, 126 checks + keyboard + terminal + filesystem + networking + persistence)`; boot QEMU UEFI: `RESULT: QEMU boot test PASSED [uefi] (0.5.0, x86_64, 126 checks + keyboard + terminal + filesystem + networking + persistence)`; nessun warning.
+- Rete reale in QEMU (rete utente, NIC e1000): MAC `52:54:00:12:34:56`, link up; DHCP `10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s`; `ping 10.0.2.2 3` → 3 ricevuti su 3, `ttl=255 time<10 ms`; `dns example.com` → `172.66.147.243 (A, TTL 207 s, via 10.0.2.3)` nella build finale (in un'esecuzione precedente `104.20.23.154`, TTL 283 s: la risposta dipende dal resolver del host); `fetch 10.0.2.2 <porta> /index.html` → `HTTP/1.0 200 OK (220 bytes in 2 segments)` e corpo `GEMINI-OS fetch test payload 0.5.0`; host `curl` → guest TCP 8080 → corpo con `GEMINI-OS 0.5.0 net service`, `mac=52:54:00:12:34:56`, `ip=10.0.2.15/24 gateway=10.0.2.2 dns=10.0.2.3`; `fw block tcp 8080` → curl del host fallisce; `fw allow tcp 8080` → curl riesce; `netconfig 10.0.2.16 ...` → `(static, lease 0 s)`; `dhcp` → ripristina `10.0.2.15/24`, nuovo curl riesce. Boot B: nuova NIC e nuovo DHCP, `ping 10.0.2.2 1` ricevuto.
+- ISO 0.5.0: 5.017.600 byte, SHA256 `4999f5e10697bda8190d3c1ce4d29daabfa03f5550ae754038479ecb98bbeb83`; kernel 229.368 byte, entry `0xffffffff800076b0`, SHA256 `084c7944ef64e8e783d71376bb0edd4b74ac1a668d4e06f13d361b9b1fbda2ad`; screenshot `docs/images/terminal-0.5.0.png` 23.870 byte, SHA256 `09c1e451906f7768cf3bb2032de2c666b78eb357a2e6648886ffd81d4c205fab`.
+- Avvio headless con `timeout 8 ./scripts/run-qemu.sh` fino a `BOOT_OK version=0.5.0` con righe `Net: ...` e rete utente; uscita 124 per timeout (atteso).
+
+### Not included
+- VirtualBox non verificato (nemmeno la NIC e1000 emulata); NIC Intel reale e hardware x86_64 reale non verificati; CI non osservata su GitHub; nessun supporto o immagine ARMv6/Raspberry Pi 1.
+- Nessuno scheduler, userspace/Ring 3, syscall, esecuzione di programmi esterni, servizio AI o desktop. Lo stack di rete gira in Ring 0 dentro il kernel.
+- Rete limitata: IPv4 soltanto, nessuna frammentazione IP (i frammenti sono scartati), nessun IPv6, nessun TLS/HTTPS, nessun UDP applicativo oltre DHCP/DNS, un solo server HTTP e un solo client TCP alla volta (senza ritrasmissione completa, controllo di congestione o finestra dinamica), DNS solo record A, `fetch` solo HTTP/1.0 senza chunked/redirect/proxy, nessun rinnovo automatico del lease DHCP, nessuna riconfigurazione automatica al cambio link.
+- Firewall: solo in ingresso sulla porta TCP 8080, senza stato, senza filtro in uscita, senza regole per indirizzo; la verifica del blocco avviene sul SYN. Dopo `fw block` l'host `curl` va in timeout; QEMU slirp può ritrasmettere il SYN e completare la connessione bloccata dopo `fw allow` (contatori osservati: 4 richieste servite dopo tre curl del host, 3 riuscite e una bloccata).
+- Comandi non coperti dal test QEMU: `fw remove`, errori di sintassi dei comandi rete, `ping` verso nomi DNS, `fetch` verso nomi DNS o errori HTTP, timeout ARP/DNS, DHCP senza server (fallback `netconfig` non esercitato nel test automatico, solo il percorso statico `netconfig`), `net` senza NIC. Sono coperti solo in parte dai test host di protocollo.
+- `net`/`ping`/`dns`/`fetch`/`dhcp` bloccano il terminale con polling fino a timeout (1-4 s) se la rete non risponde; il main loop non è rientrante e la tastiera resta in coda durante l'attesa.
 
 ## [0.4.0] - 2026-12-25
 

@@ -1,10 +1,10 @@
 # Assistente AI (Ollama e Google Gemini)
 
-> **Stato: PROGETTAZIONE, NON IMPLEMENTATO in 0.4.0.** Il servizio `services/ai-service/` non esiste ancora e sarà introdotto nel milestone 0.6. Questo documento fissa requisiti, interfacce previste e politiche di sicurezza. In 0.4.0 il kernel non ha rete, non ha userspace e non contiene alcun client AI, alcuna API key e alcuna cronologia. La 0.4 aggiunge un filesystem locale minimale (GemFS, file fino a 4096 byte) che in futuro potrà ospitare configurazione e cronologia, ma senza cifratura e con soli permessi del proprietario: non è adatto a segreti.
+> **Stato: PROGETTAZIONE, NON IMPLEMENTATO in 0.5.0.** Il servizio `services/ai-service/` non esiste ancora e sarà introdotto nel milestone 0.6. Questo documento fissa requisiti, interfacce previste e politiche di sicurezza. In 0.5.0 il kernel non ha userspace e non contiene alcun client AI, alcuna API key e alcuna cronologia. La 0.5 aggiunge uno stack IPv4 e un servizio HTTP in chiaro dentro il kernel (nessun TLS, nessun userspace): il servizio AI del 0.6 avrà bisogno di TLS per Gemini (oggi assente) e di un percorso di rete per i processi (oggi assente). Il filesystem locale minimale (GemFS, file fino a 4096 byte) potrà ospitare configurazione e cronologia, ma senza cifratura e con soli permessi del proprietario: non è adatto a segreti.
 
 ## Architettura prevista
 
-- **Servizio userspace separato dal kernel**: `services/ai-service/`, processo isolato con accesso alla rete solo tramite lo stack networking di GEMINI-OS (0.5). Il kernel non conosce API key, prompt, risposte o cronologia.
+- **Servizio userspace separato dal kernel**: `services/ai-service/`, processo isolato con accesso alla rete solo tramite lo stack di rete di GEMINI-OS. Lo stack di rete esiste dalla 0.5 ma gira ancora in Ring 0 e non esiste userspace: il 0.6 dovrà definire come il servizio accede alla rete (syscall/servizio di rete) e aggiungere TLS per Gemini. Il kernel non conosce API key, prompt, risposte o cronologia.
 - **Client HTTP Rust** nel servizio:
   - Ollama: HTTP semplice verso endpoint configurabile (default `http://localhost:11434`, esempio LAN `http://192.168.1.100:11434`), API nativa Ollama.
   - Google Gemini: HTTPS verso l'endpoint ufficiale `https://generativelanguage.googleapis.com`, con verifica TLS obbligatoria.

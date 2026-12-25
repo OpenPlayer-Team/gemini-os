@@ -1,6 +1,6 @@
 # Architettura
 
-Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.4.0. Le sezioni finali descrivono solo i milestone futuri e sono marcate come progetto.
+Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.5.0. Le sezioni finali descrivono solo i milestone futuri e sono marcate come progetto.
 
 ## Principi
 
@@ -19,22 +19,27 @@ drivers/
   keyboard-ps2/         gemini-keyboard: i8042 + decoder scancode set 1 (no_std, 7 test host)
   pit-8253/             gemini-pit: PIT 8253/8254 (no_std, 3 test host)
   ata-pio/              gemini-ata: driver ATA PIO LBA28 primary master (no_std, 6 test host)
+  e1000/                gemini-e1000: registri, descrittori e helper e1000 82540EM (no_std, 6 test host)
 crates/
   gemini-memory/        memory map Limine, PMM bitmap, indici page table (no_std, 16 test host)
   gemini-alloc/         allocatore free-list (no_std, 8 test host)
   gemini-shell/         line editor, cronologia, parser comandi (no_std, 15 test host)
   gemini-fs/            GemFS v1: superblocco, inode, bitmap, directory, permessi (no_std, 17 test host)
+  gemini-net/           stack eth, arp, ipv4, icmp, udp, tcp, dhcp, dns, firewall (no_std, 14 test host)
 arch/x86_64/            linker.ld, isr.S
 kernel/src/
   main.rs               entry point, sequenza di boot e loop del terminale
   bootlog.rs            log di boot copiato in una lista statica (32 righe)
   console_fb.rs         console/terminale 78x45 nel framebuffer con riga modificabile
-  terminal.rs           comandi built-in del terminale (sistema e filesystem)
+  terminal.rs           comandi built-in del terminale (sistema, filesystem, rete)
   disk.rs               stato del disco ATA, init, KernelDisk come BlockDevice
   fs.rs                 istanza globale GemFS e fs::with
+  pci.rs                scansione PCI (0xCF8/0xCFC), ricerca e1000 8086:100E, BAR0
+  net/mod.rs            stack di rete nel kernel, stato, DHCP, ping, DNS, TCP/HTTP, firewall
+  net/e1000.rs          driver kernel e1000: MMIO, reset, MAC, ring RX/TX, DMA, polling
   bootui.rs             schermata di panico
   pmm.rs                PMM bitmap statica da 4 GiB
-  paging.rs             page table proprie per heap e MMIO APIC
+  paging.rs             page table proprie per heap, MMIO APIC e finestra MMIO e1000
   heap.rs               #[global_allocator] con sezioni critiche
   memory.rs             setup memoria: PMM, heap, self-test
   timer.rs              tick PIT su IRQ0 e self-test
@@ -43,11 +48,11 @@ kernel/src/
   arch/x86_64/          port.rs, gdt.rs, idt.rs, pic.rs, apic.rs
 boot/limine.conf        configurazione Limine
 scripts/                build-iso.sh, make-disk.sh, run-qemu.sh
-tests/boot_qemu.sh      test QEMU BIOS/UEFI a due avvii (tastiera, terminale, filesystem, persistenza)
+tests/boot_qemu.sh      test QEMU BIOS/UEFI a due avvii (tastiera, terminale, filesystem, rete, persistenza)
 docs/                   documentazione e screenshot reali
 ```
 
-## Flusso di avvio 0.4.0
+## Flusso di avvio 0.5.0
 
 ```text
 Firmware (BIOS o UEFI)
@@ -65,13 +70,15 @@ Firmware (BIOS o UEFI)
             ├─ heap: 64 pagine a 0xffffff0000000000 + self-test Vec/Box
             ├─ APIC: LINT0 ExtINT pass-through per la PIC
             ├─ PIT 100 Hz (IRQ0), tastiera PS/2 (IRQ1) e coda eventi
+            ├─ scansione PCI: Intel e1000 8086:100E, BAR0 MMIO 128 KiB → finestra uncached, reset, ring RX/TX, link up
             ├─ sonda ATA PIO del primary master (IDENTIFY) → stato disco statico
             ├─ sti; self-test #BP (int3) e 10 tick PIT
+            ├─ DHCP automatico (DISCOVER/OFFER/REQUEST/ACK) → IP, maschera, gateway, DNS, lease
             ├─ log Terminal: line editor ready; marker GEMINI-OS:BOOT_OK mode=terminal
-            └─ main loop: sti; hlt → eventi tastiera → LineEditor → comandi → console/seriale
+            └─ main loop: sti; hlt → eventi tastiera → LineEditor → comandi → console/seriale; net::poll() a ogni risveglio
 ```
 
-La sonda del disco avviene prima di smascherare IRQ0/IRQ1, quindi con interrupt disabilitati. Se il disco manca il boot prosegue con una riga `[INFO]` e i comandi filesystem rispondono con `I/O error`.
+La sonda del disco e il bring-up della NIC avvengono prima di smascherare IRQ0/IRQ1, quindi con interrupt disabilitati. Se il disco manca il boot prosegue con una riga `[INFO]` e i comandi filesystem rispondono con `I/O error`. Se la NIC manca, il boot prosegue con `[INFO] Net: no e1000 NIC found` e i comandi di rete rispondono che la rete non è disponibile. Il DHCP usa IRQ0 (timer) per i timeout, quindi parte dopo lo `sti`; se fallisce, la riga `[WARN] Net: DHCP failed ...` lascia la configurazione vuota e si può usare `netconfig` o riprovare con `dhcp`.
 
 ## Memoria
 
@@ -128,13 +135,60 @@ Formato di un inode (128 byte, little-endian): `used` (u8), `kind` (u8: 1 file, 
 - **`kernel/src/terminal.rs`**: i comandi filesystem eseguono operazioni reali su GemFS e replicano ogni riga su COM1 con `[terminal]`. `ls` usa un buffer heap da 128 `DirEntry`; `cat` legge al massimo 4096 byte in heap, stampa testo UTF-8 riga per riga (un file binario è segnalato come `binary data`) e tronca le righe oltre 160 caratteri (`MAX_OUTPUT`). `format` chiama `info()`: se il disco è già formattato e non c'è l'argomento `force`, rifiuta.
 - **Test QEMU**: due avvii sullo stesso file disco (boot A e boot B), log separati, controlli incrociati; il disco di test è ricreato vuoto a ogni esecuzione.
 
+## Networking e servizi (0.5)
+
+### Driver e1000 (`drivers/e1000` + `kernel/src/net/e1000.rs`)
+
+- **PCI** (`kernel/src/pci.rs`): meccanismo #1 con porte `0xCF8`/`0xCFC`, scansione bus 0..15, device 0..31, function 0. Cerca vendor `0x8086` device `0x100E` (Intel 82540EM, la NIC emulata da `-device e1000` di QEMU). Abilita memory space e bus master nel command register, legge BAR0 (maschera i bit di I/O, la finestra e' da 128 KiB).
+- **MMIO**: la finestra del BAR viene mappata a `HEAP_VIRT_BASE + 0x2000_0000` (`0xffffff0020000000`, 32 pagine da 4 KiB) con PWT+PCD (uncached) tramite `map_mmio_page`, senza usare l'HHDM. I registri si leggono e scrivono con accessi volatili a 32 bit.
+- **Inizializzazione**: reset software (`CTRL_RST`), attesa, maschera di tutti gli interrupt (`IMC=0xFFFFFFFF`, il driver usa solo polling), MAC da `RAL0/RAH0` con fallback sulla lettura EEPROM (`EERD`), azzeramento delle MTA, ring legacy: 32 descrittori RX (`RxDesc` 16 byte: addr, length, checksum, status, errors, special) e 16 descrittori TX (`TxDesc` 16 byte: addr, length, cso, cmd, status, css, special) allocati in frame PMM e scritti tramite alias HHDM; un buffer da un frame per ogni descrittore. Programma RDBAL/RDBAH/RDLEN/RDH/RDT, TDBAL/TDBAH/TDLEN/TDH/TDT, RCTL (enable, broadcast accept, buffer 2048, SECRC), TCTL (enable, pad, collision threshold, collision distance), TIPG (`10/8/6`), quindi `CTRL_SLU`.
+- **RX**: `poll` controlla il bit DD dei descrittori a partire da `rx_cur`; per ogni frame letto aggiorna i contatori e restituisce il buffer al ring (`RDT`). **TX**: copia il frame nel buffer del descrittore corrente, imposta `EOP|IFCS|RS`, avanza `TDT` e attende il bit DD con limite di iterazioni. Frame troncati oltre la dimensione del buffer vengono scartati e contati in `dropped`.
+- **Test host** (`gemini-e1000`): costanti, dimensione descrittori, helper MAC/EEPROM, valori di controllo.
+
+### Stack di protocolli (`crates/gemini-net`, `no_std`, senza allocazioni)
+
+| Modulo | Responsabilita' |
+|---|---|
+| `checksum` | somma a 16 bit in complemento a uno (RFC 1071), usata da IPv4, ICMP, UDP e TCP |
+| `eth` | frame Ethernet II, parsing e costruzione header (MAC, tipo `0x0800` IPv4, `0x0806` ARP) |
+| `arp` | richiesta e risposta ARP per IPv4, cache da 8 voci con sostituzione round-robin |
+| `ipv4` | header IPv4 da 20 byte, versione/IHL, lunghezza totale, TTL (0 rifiutato), protocollo, checksum; i frammenti (MF o offset non zero) vengono scartati; costruzione con IP sorgente/destinazione e checksum |
+| `icmp` | echo request e echo reply (tipo 8/0), checksum, identificativo, sequenza e dati |
+| `udp` | header da 8 byte, checksum con pseudo-header IPv4, parsing e costruzione |
+| `tcp` | header da 20 byte (porta, seq, ack, offset, flag SYN/ACK/FIN/RST/PSH, finestra 4096, checksum con pseudo-header), parsing e costruzione; lo stato della connessione e' nel kernel |
+| `dhcp` | costruzione DISCOVER/REQUEST (UDP 68→67, broadcast) e parsing OFFER/ACK con opzioni 53 (tipo), 54 (server id), 1 (maschera), 3 (gateway), 6 (DNS), 51 (lease) |
+| `dns` | query A con RD, parsing risposta (header, domanda, risposta, compressione nomi con puntatori, salto CNAME, sezione A, RCODE) |
+| `firewall` | tabella da 8 regole (azione allow/block, protocollo TCP/UDP, porta destinazione), prima regola corrispondente, default allow, contatori `allowed`/`blocked` |
+
+### Integrazione nel kernel (`kernel/src/net/mod.rs`)
+
+- **Stato**: `SyncUnsafeCell<Option<NetState>>` con configurazione IPv4 (indirizzo, maschera, gateway, DNS, lease, modo `dhcp`/`static`), MAC, contatori RX/TX/drop, contatori protocolli, cache ARP, stato del servizio TCP 8080 (listen, connessione, buffer), stato del client TCP (`fetch`), firewall e contatori HTTP. Tutto gira in single-core con interrupt disabilitati attorno agli accessi critici; i buffer di frame sono locali o statici, senza heap.
+- **`init()`**: scansione PCI, bring-up e1000, MAC e link; chiamata prima di smascherare IRQ0/IRQ1. **`poll()`**: svuota il ring RX, smista i frame (ARP, IPv4/ICMP echo reply verso il ping in attesa, UDP verso DHCP o DNS in attesa, TCP verso il servizio 8080 o il client `fetch`), gestisce il servizio HTTP e ritrasmette se necessario. Viene chiamato nel main loop e dentro i cicli di attesa dei comandi di rete.
+- **DHCP client**: al boot e con `dhcp` invia DISCOVER broadcast, aspetta OFFER, invia REQUEST, aspetta ACK; salva IP, maschera, gateway, DNS, server id e lease (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, lease 86400 s in QEMU). `netconfig IP MASK GATEWAY DNS` imposta la configurazione statica (lease 0 s).
+- **ARP**: prima di inviare a un IP della subnet chiede il MAC con ARP; il gateway si usa per indirizzi fuori subnet. La cache ha 8 voci e si aggiorna con le risposte e con i frame in ingresso.
+- **`ping HOST [COUNT]`**: risolve l'host (IP o nome via DNS), invia echo request (id `0x4745`, 24 byte di dati) e aspetta le echo reply, stampando `ttl` e tempo in tick (sotto 10 ms: `time<10 ms`).
+- **`dns NAME`**: invia la query A al server DNS configurato e stampa `DNS <nome> -> <ip> (A, TTL <n> s, via <server>)`.
+- **Servizio HTTP/1.0 su TCP 8080**: listen passivo (SYN → SYN-ACK → ACK → richiesta fino a `\r\n\r\n` → risposta `200 OK` con `Content-Length` e corpo reale: versione, MAC, IPv4, gateway, DNS, contatori RX/TX, richieste servite → FIN). Il firewall viene consultato sul SYN in ingresso; una regola `block` scarta il pacchetto e incrementa `blocked`. Un solo client alla volta.
+- **`fetch HOST PORT PATH`**: client TCP attivo (ARP, SYN, SYN-ACK, ACK, `GET <path> HTTP/1.0` con `Host`, lettura della risposta fino a FIN o fine dati, stampa della riga di stato, del `Content-Length`, del corpo decodificato in testo e del numero di segmenti).
+- **Comandi**: `net` (riepilogo NIC, IPv4, traffico, ARP, protocolli, servizio, firewall), `netconfig`, `dhcp`, `ping`, `dns`, `fetch`, `fw [block|allow|remove] tcp|udp PORT`. L'output va alla console e al seriale con `[terminal]`; il servizio logga `[net] HTTP service: ...` su COM1.
+
+### Limiti della rete 0.5
+
+- Solo IPv4, niente IPv6 e niente frammentazione IP (i frammenti sono scartati).
+- Nessun TLS/HTTPS, nessuna autenticazione: il servizio 8080 e il client `fetch` sono in chiaro.
+- UDP solo per DHCP e DNS; un solo client e un solo server TCP alla volta, senza ritrasmissione completa, controllo di congestione, finestra dinamica o opzioni TCP.
+- DNS solo record A e un server; `fetch` solo HTTP/1.0 senza chunked, redirect o proxy.
+- DHCP senza rinnovo automatico e senza riconfigurazione al cambio link; il lease viene solo registrato.
+- Firewall solo in ingresso sulla porta TCP 8080, senza stato, senza filtro in uscita e senza regole per indirizzo.
+- I comandi di rete bloccano il terminale con polling fino a timeout se la rete non risponde.
+
 ## Input, terminale e console
 
 - **Tastiera** (`drivers/keyboard-ps2`): inizializza il controller i8042 (IRQ1 smascherato, traduzione scancode set 2 → set 1, scanning abilitato, LED spenti), riceve i byte su IRQ1, decodifica scancode set 1 in `KeyEvent` (lettere, cifre, simboli, Shift, Caps Lock, Enter, Backspace, Delete, Left, Right, Up, Down, Home, End, tastierino esteso). Layout US.
 - **Coda eventi** (`kernel/src/input.rs`): ring buffer statico da 64 eventi riempito dall'IRQ1 e svuotato dal main loop; overflow registrato e ignorato.
 - **Editor di riga e cronologia** (`crates/gemini-shell`): `LineEditor` tiene la riga (massimo 69 caratteri ASCII stampabili), la posizione del cursore e la cronologia (16 voci, in memoria). Supporta inserimento in mezzo alla riga, Backspace, Delete, frecce sinistra/destra, Home, End; Up/Down scorrono la cronologia e Down dopo l'ultima voce ripristina la bozza. La cronologia salta righe vuote e duplicati consecutivi, scarta la voce più vecchia quando è piena e registra il comando prima di eseguirlo. `parse_command` separa nome e argomenti (testo restante senza spazi ai bordi).
 - **Console** (`kernel/src/console_fb.rs` + `TextGrid` in `drivers/framebuffer/src/text.rs`): griglia 78x45, font 8x8 scala 2, 1280x800. Prompt `gemini> `, riga di input modificabile senza a capo (`update_input` cancella 69 celle dopo il prompt, riscrive il testo e posiziona il cursore), output dei comandi, scrolling; header, footer, cursore lime e righe di boot `[ OK ]`/`[INFO]`/`[WARN]`. Ogni Invio scrive sul seriale `[gemini] Console input: "..."`.
-- **Terminale** (`kernel/src/terminal.rs`): esegue solo comandi built-in del kernel. Comandi di sistema: `help`, `mem` (frame PMM liberi/totali e heap), `ticks`, `uptime`, `version`, `history`, `echo TEXT`, `clear`. Comandi filesystem: `disk`, `format [force]`, `ls [DIR]`, `cat FILE`, `write FILE TEXT`, `mkdir DIR`, `rm FILE`, `rmdir DIR`, `chmod MODE PATH`. Un comando sconosciuto stampa un messaggio con il nome e il suggerimento `help`. Ogni riga di output va alla console e al seriale con il prefisso `[terminal]`. `clear` azzera la griglia, stampa il banner e un nuovo prompt. Nessun programma esterno, nessuna rete.
+- **Terminale** (`kernel/src/terminal.rs`): esegue solo comandi built-in del kernel. Comandi di sistema: `help`, `mem` (frame PMM liberi/totali e heap), `ticks`, `uptime`, `version`, `history`, `echo TEXT`, `clear`. Comandi filesystem: `disk`, `format [force]`, `ls [DIR]`, `cat FILE`, `write FILE TEXT`, `mkdir DIR`, `rm FILE`, `rmdir DIR`, `chmod MODE PATH`. Comandi di rete: `net`, `netconfig IP MASK GATEWAY DNS`, `dhcp`, `ping HOST [COUNT]`, `dns NAME`, `fetch HOST PORT PATH`, `fw [block|allow|remove] tcp|udp PORT`. Un comando sconosciuto stampa un messaggio con il nome e il suggerimento `help`. Ogni riga di output va alla console e al seriale con il prefisso `[terminal]`. `clear` azzera la griglia, stampa il banner e un nuovo prompt. Nessun programma esterno.
 
 ## Moduli
 
@@ -145,11 +199,13 @@ Formato di un inode (128 byte, little-endian): `used` (u8), `kind` (u8: 1 file, 
 | `drivers/keyboard-ps2` (`gemini-keyboard`) | i8042 + decoder scancode set 1 | 7 |
 | `drivers/pit-8253` (`gemini-pit`) | calcolo divisore PIT | 3 |
 | `drivers/ata-pio` (`gemini-ata`) | ATA PIO LBA28 primary master e parsing `IDENTIFY` | 6 |
+| `drivers/e1000` (`gemini-e1000`) | registri, descrittori e helper e1000 82540EM | 6 |
 | `crates/gemini-memory` | memory map, PMM bitmap, indici page table | 16 |
 | `crates/gemini-alloc` | allocatore free-list | 8 |
 | `crates/gemini-shell` | line editor, cronologia, parser comandi | 15 |
 | `crates/gemini-fs` (`gemini-fs`) | GemFS v1: superblocco, inode, bitmap, directory, permessi | 17 |
-| `kernel` | boot, paging, heap, interrupt, timer, input, disco, fs, terminale, console | — (testato in QEMU) |
+| `crates/gemini-net` (`gemini-net`) | stack eth, arp, ipv4, icmp, udp, tcp, dhcp, dns, firewall | 14 |
+| `kernel` | boot, paging, heap, interrupt, timer, input, disco, fs, PCI, e1000, stack di rete, servizi, terminale, console | — (testato in QEMU) |
 
 ## Scelte e limiti attuali
 
@@ -162,13 +218,13 @@ Formato di un inode (128 byte, little-endian): `used` (u8), `kind` (u8: 1 file, 
 - **GemFS v1 minimale**: nessun journal, cache, fsck, cifratura, link simbolici o hard link, mount multipli, utenti diversi da root, ACL. I permessi coprono solo i bit del proprietario. I file sono al massimo 4096 byte, 64 inode, 128 voci per directory, path fino a 4 componenti, 2 MiB massimi di filesystem. Dopo una scrittura ogni operazione fa `flush` del disco; un'interruzione a metà scrittura può lasciare il filesystem incoerente e richiedere `format force`.
 - **Framebuffer 1280x800 in QEMU**: la console si adatta in righe/colonne alla geometria; altri formati sono gestiti dal driver ma non provati in QEMU.
 - **Panico non recuperabile**: il sistema si ferma.
-- **Nessuna rete, AI, desktop**: non esistono codice o schermate finte.
+- **Rete in Ring 0 e limitata**: lo stack gira dentro il kernel, single-core, con polling; niente TLS, IPv6, frammentazione, rinnovo DHCP, firewall con stato o in uscita; un solo servizio HTTP in chiaro e un solo client TCP alla volta. Dettagli in [SECURITY.md](SECURITY.md).
+- **Nessuna AI, desktop**: non esistono codice o schermate finte.
 
 ## Progetto per i prossimi milestone
 
 Le voci seguenti sono **pianificate, non implementate**:
 
-- **0.5 Networking e servizi**: stack TCP/IP, configurazione di rete, servizi e firewall.
 - **0.6 Assistente AI**: servizio userspace separato dal kernel, provider Ollama e Google Gemini, selettore provider, streaming, cronologia; vedi [AI.md](AI.md).
 - **0.7 Desktop**: interfaccia grafica moderna scura lime/viola con finestre, taskbar, terminale, file manager, impostazioni, monitor di sistema e AI Assistant; variante leggera per hardware limitato.
 - **0.8 ARMv6**: porting su Raspberry Pi 1 (ARM1176JZF-S), immagine microSD; vedi [RASPBERRY_PI_1.md](RASPBERRY_PI_1.md).
