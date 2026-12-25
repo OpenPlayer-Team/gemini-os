@@ -1,6 +1,40 @@
-# Test e risultati — 0.5.0
+# Test e risultati — 0.5.0 e 0.6-A1
 
-Report della build **0.5.0** verificata il 25 dicembre 2026 in questo ambiente. Tutti i numeri, gli hash e le righe di log qui riportati vengono dalle esecuzioni reali di questa build. Le voci non eseguite sono elencate in [Non eseguito](#non-eseguito).
+Report della build **0.5.0** verificata il 25 dicembre 2026 in questo ambiente, con l'aggiunta della fase **0.6-A1** (processi Ring 3 e syscall). Tutti i numeri, gli hash e le righe di log qui riportati vengono dalle esecuzioni reali. Le voci non eseguite sono elencate in [Non eseguito](#non-eseguito).
+
+## 0.6-A1 — Processi Ring 3, scheduler, ELF loader, syscall (25 dicembre 2026)
+
+| Verifica | Comando | Esito |
+|---|---|---|
+| Formattazione | `cargo fmt --all --check` | Pulito |
+| Clippy host, kernel, user-selftest | `cargo clippy ... -- -D warnings` | Pulito (0 warning) |
+| Test host | `cargo test --workspace --exclude gemini-kernel --locked --offline` | **112 test superati**, 0 falliti |
+| Build kernel + ISO + ELF utente | `./scripts/build-iso.sh` | ISO 5.046.272 byte, SHA256 `153a4256d715921b49f6ee71fb76fcec07c1d8ca6e006a22a6ff79d9561379af`; `user-selftest.elf` 8.944 byte |
+| Test QEMU BIOS | `./tests/boot_qemu.sh` | **PASSED** [bios], 132 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace |
+| Test QEMU UEFI | `OVMF_CODE=... OVMF_VARS=... ./tests/boot_qemu.sh uefi` | **PASSED** [uefi], 132 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace |
+
+Righe reali del log seriale (bios):
+
+```text
+[gemini] User: selftest ELF 8944 bytes (/boot/user-selftest.elf), pid 1 and 2 ready
+GEMINI-OS:BOOT_OK version=0.5.0 arch=x86_64 mode=terminal
+[user] user-selftest: hello from ring 3
+[gemini] User: pid 1 exited with code 42
+[gemini] User: pid 2 killed by CPU exception vector=14 error=0x5 rip=0x40001d
+```
+
+Il PID 1 (`user_main` mode 0) esegue `SYS_GETPID` e `SYS_WRITE` e termina con `SYS_EXIT` 42. Il PID 2 (mode 1) legge un indirizzo del kernel (`0xffffffff80000000`) da Ring 3: la pagina supervisor-only genera `#PF` (vector 14, error code `0x5` = present, read, user); il kernel termina solo il PID 2 e il terminale resta attivo. Nuovi controlli in `tests/boot_qemu.sh`: riga `User: selftest ELF`, `/boot/user-selftest.elf), pid 1 and 2 ready`, `[user] user-selftest: hello from ring 3`, `User: pid 1 exited with code 42`, `User: pid 2 killed by CPU exception vector=14 error=0x5`, assenza di `user-selftest: FAIL isolation read returned`. Messaggio finale: `RESULT: QEMU boot test PASSED [bios|uefi] (0.5.0, x86_64, 132 checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace)`.
+
+### Cosa copre 0.6-A1
+
+- Kernel task separato per il terminale; task utente con stack kernel statico da 16 KiB e stack utente da 32 KiB con guard page non mappata; PML4 proprio per ogni processo (kernel higher half copiato, pagine utente `FLAG_USER`).
+- Scheduler: task 0 (terminale) non preemptito; timer IRQ0 preempte i task utente con quantum di 2 tick (20 ms); `SYS_YIELD` e `int 0x81` per cedere il turno; processi terminati marcati `Unused`.
+- GDT con descrittori utente `0x28`/`0x30` (`USER_CS=0x2B`, `USER_DS=0x33`); `TSS.rsp0` aggiornato al cambio task; `EFER.NXE` attivo; pagine heap, MMIO e dati mappate con NX.
+- ELF64 loader: verifica magic, classe 64, `ET_EXEC`, macchina x86_64, entry point canonico, segmenti `PT_LOAD` non sovrapposti, `memsz >= filesz`, limiti di dimensione; copia segmenti e azzera BSS in pagine utente.
+- Syscall (`int 0x80`): `SYS_EXIT`, `SYS_WRITE` (fd 1/2, massimo 256 byte, buffer validato), `SYS_GETPID`, `SYS_YIELD`; numero sconosciuto → `ENOSYS`; puntatori utente validati con controllo di intervallo e presenza pagina.
+- Eccezioni in Ring 3: `on_user_exception` termina il processo con log `killed by CPU exception`, senza panico del kernel.
+
+Non ancora coperto da 0.6-A1: IPC/capability, socket API, `wait` tra processi, TLS, HTTP/1.1, JSON, servizio AI, RTC, CSPRNG. Restano da fare in 0.6-A2..A5 e 0.6-B.
 
 ## Ambiente
 

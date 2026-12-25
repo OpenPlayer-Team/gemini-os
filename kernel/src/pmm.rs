@@ -91,3 +91,17 @@ pub fn alloc_frame() -> Option<u64> {
         slot.as_mut().and_then(BitmapAllocator::alloc_frame)
     })
 }
+
+/// Free a 4 KiB physical frame previously returned by [`alloc_frame`].
+///
+/// Returns `false` for misaligned addresses, frames outside the managed range
+/// and frames that are already free.
+pub fn free_frame(phys: u64) -> bool {
+    without_interrupts(|| {
+        // SAFETY: interrupts disabled; single CPU; the allocator was set up
+        // during boot before any caller runs.
+        let slot = unsafe { &mut *ALLOCATOR.get() };
+        slot.as_mut()
+            .is_some_and(|allocator| allocator.free_frame(phys))
+    })
+}

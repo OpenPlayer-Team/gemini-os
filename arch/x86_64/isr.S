@@ -73,6 +73,21 @@ ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
 
+/* Syscall gate (vector 128, DPL 3) and kernel yield (vector 129, DPL 0). */
+.global isr_syscall_stub
+.align 8
+isr_syscall_stub:
+    push 0
+    push 128
+    jmp isr_common
+
+.global isr_yield_stub
+.align 8
+isr_yield_stub:
+    push 0
+    push 129
+    jmp isr_common
+
 .global isr_reserved_stub
 .align 8
 isr_reserved_stub:
@@ -81,9 +96,10 @@ isr_reserved_stub:
     jmp isr_common
 
 /* Save the 15 general-purpose registers, call the Rust dispatcher with a
- * pointer to the saved frame, then restore everything and iret. The stack is
- * aligned before the call as required by the SysV ABI; rbx holds the original
- * frame pointer (it is callee-saved and is restored from the frame below). */
+ * pointer to the saved frame. The dispatcher returns the frame to resume
+ * (the same frame, or another task's frame after a context switch): rsp is
+ * set to that pointer, then everything is restored and iret runs. The stack
+ * is aligned before the call as required by the SysV ABI. */
 .align 16
 isr_common:
     cld
@@ -103,10 +119,9 @@ isr_common:
     push r14
     push r15
     mov rdi, rsp
-    mov rbx, rsp
     and rsp, -16
     call gemini_interrupt_dispatch
-    mov rsp, rbx
+    mov rsp, rax
     pop r15
     pop r14
     pop r13

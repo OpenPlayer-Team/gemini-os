@@ -31,6 +31,7 @@ mod net;
 mod paging;
 mod pci;
 mod pmm;
+mod proc;
 mod sync;
 mod terminal;
 mod timer;
@@ -406,6 +407,32 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    // Ring 3 self-test ELF provided as a Limine module (0.6-A1).
+    match limine::module(0) {
+        Some(file) => match file.bytes() {
+            Some(bytes) => {
+                let first = proc::spawn_user(bytes, 0);
+                let fault = proc::spawn_user(bytes, 1);
+                match (first, fault) {
+                    (Ok(pid1), Ok(pid2)) => log.ok(format_args!(
+                        "User: selftest ELF {} bytes ({}), pid {} and {} ready",
+                        bytes.len(),
+                        file.path().unwrap_or("module"),
+                        pid1,
+                        pid2
+                    )),
+                    (first, fault) => log.warn(format_args!(
+                        "User: selftest not started ({:?}, {:?})",
+                        first.err(),
+                        fault.err()
+                    )),
+                }
+            }
+            None => log.warn(format_args!("User: module 0 has no usable bytes")),
+        },
+        None => log.info(format_args!("User: no module provided by the bootloader")),
+    }
+
     log.ok(format_args!(
         "Terminal: line editor ready (max {} chars, history {} entries)",
         gemini_shell::LINE_MAX,
@@ -422,7 +449,12 @@ pub extern "C" fn _start() -> ! {
         "GEMINI-OS:BOOT_OK version={VERSION} arch=x86_64 mode=terminal"
     ));
 
-    // Interactive terminal loop: wake on IRQ0/IRQ1 and consume key events.
+    proc::start_terminal(terminal_main)
+}
+
+/// Kernel terminal task: wakes on IRQ0/IRQ1, polls the NIC, gives runnable
+/// user processes a turn (`int 0x81`) and consumes key events.
+extern "C" fn terminal_main() -> ! {
     let mut editor = LineEditor::new();
     loop {
         // SAFETY: interrupts are enabled; hlt wakes on the next IRQ.
@@ -430,6 +462,7 @@ pub extern "C" fn _start() -> ! {
             core::arch::asm!("sti; hlt", options(nomem, nostack));
         }
         net::poll();
+        proc::yield_to_users();
         while let Some(event) = input::pop() {
             let redraw = match event {
                 KeyEvent::Char(ch) => editor.insert(ch),

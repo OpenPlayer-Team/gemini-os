@@ -6,8 +6,8 @@ Stato verificato per la versione **0.5.0** (25 dicembre 2026). "Verificato" sign
 
 | Piattaforma | Avvio | Stato | Prova |
 |---|---|---|---|
-| QEMU x86_64, BIOS (SeaBIOS), 256 MiB | ISO avviabile, Limine 12.12.0 | **Verificato** | `tests/boot_qemu.sh`: 126 controlli + tastiera + terminale + filesystem + rete + persistenza, due avvii |
-| QEMU x86_64, UEFI (OVMF 4M), 512 MiB | ISO avviabile, Limine 12.12.0 | **Verificato** | `tests/boot_qemu.sh uefi`: 126 controlli + tastiera + terminale + filesystem + rete + persistenza, due avvii |
+| QEMU x86_64, BIOS (SeaBIOS), 256 MiB | ISO avviabile, Limine 12.12.0 | **Verificato** | `tests/boot_qemu.sh`: 132 controlli + tastiera + terminale + filesystem + rete + persistenza + ring-3 userspace, due avvii |
+| QEMU x86_64, UEFI (OVMF 4M), 512 MiB | ISO avviabile, Limine 12.12.0 | **Verificato** | `tests/boot_qemu.sh uefi`: 132 controlli + tastiera + terminale + filesystem + rete + persistenza + ring-3 userspace, due avvii |
 | QEMU x86_64, NIC e1000 82540EM + rete utente | DHCP, ICMP, DNS, TCP, HTTP, firewall | **Verificato** | log BIOS e UEFI + server HTTP locale + `curl` del host |
 | QEMU x86_64 senza NIC (`-nic none` o `-net none`) | Avvio, terminale, filesystem; riga `[INFO] Net: no e1000 NIC found` | Solo percorso di codice; non coperto dal test automatico | — |
 | VirtualBox x86_64 BIOS/UEFI | — | **Non verificato** | — |
@@ -37,12 +37,13 @@ Stato verificato per la versione **0.5.0** (25 dicembre 2026). "Verificato" sign
 | Firewall `fw block/allow/remove tcp\|udp PORT` | Verificato per `block`/`allow` su TCP 8080 e per il comando `fw` | `fw remove` e regole UDP non coperte dal test QEMU |
 | `net` contatori e stato | Verificato | contatori RX/TX, protocolli, servizio, firewall |
 | 112 test host (`cargo test`) | Verificato | 14 `gemini-net`, 6 `gemini-e1000` in più |
+| 0.6-A1: processi Ring 3, ELF64, syscall, isolamento | Verificato in QEMU BIOS/UEFI | `user-selftest`: write, exit 42; fault `#PF` (vector 14) solo per il PID 2; nessun panico |
 
 ## Funzionalità non presenti o non verificate in 0.5.0
 
 - **Non verificate:** VirtualBox (BIOS/UEFI, disco, NIC e1000, rete utente/NAT), hardware x86_64 reale, NIC Intel reale, CI GitHub, QEMU senza NIC, QEMU con reti isolate/tap, DHCP senza server.
 - **Non presenti:** TLS/HTTPS, IPv6, frammentazione IP (i frammenti sono scartati), UDP applicativo oltre DHCP/DNS, rinnovo automatico del lease DHCP, DNS oltre record A, `fetch` HTTP/1.0 senza chunked/redirect/proxy, TCP multi-connessione/ritrasmissione completa/controllo di congestione, firewall con stato o in uscita o per indirizzo, servizio HTTP in chiaro senza autenticazione.
-- **Non presenti (milestone futuri):** assistente AI (0.6, solo progettazione in [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md); mancano processi/syscall, percorso di rete per i processi e TLS con verifica certificati), desktop grafico (0.7), ARMv6/Pi 1 (0.8), installer e immagini disco distribuite (0.9).
+- **Non presenti (0.6 in corso):** IPC e supervisore, socket API per processi, TCP robusto, HTTP/1.1, JSON, TLS 1.3 con verifica certificati, CSPRNG, RTC UTC, bundle CA, servizio AI `services/ai-service/` (progettazione in [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md)), consenso e cronologia. Desktop grafico (0.7), ARMv6/Pi 1 (0.8), installer e immagini disco distribuite (0.9).
 - **Limiti ereditati:** utente unico root, permessi solo proprietario, nessuno scheduler/userspace/syscall, disco solo primary master LBA28 (max 2 MiB per GemFS), tastiera solo US PS/2, NMI/double fault non esercitati, APIC timer/IOAPIC/SMP assenti.
 
 ## Dettaglio artefatto 0.5.0 verificato

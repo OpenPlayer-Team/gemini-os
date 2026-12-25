@@ -15,6 +15,7 @@ test = false
 bench = false
 
 [dependencies]
+gemini-abi = { path = "../crates/gemini-abi" }
 gemini-alloc = { path = "../crates/gemini-alloc" }
 gemini-ata = { path = "../drivers/ata-pio" }
 gemini-e1000 = { path = "../drivers/e1000" }

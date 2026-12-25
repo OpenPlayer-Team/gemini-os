@@ -1,6 +1,6 @@
 # Architettura
 
-Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.5.0. Le sezioni finali descrivono solo i milestone futuri e sono marcate come progetto.
+Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.5.0 con i primi elementi della fase 0.6-A1 (processi Ring 3 e syscall). Le sezioni finali descrivono solo i milestone futuri e sono marcate come progetto.
 
 ## Principi
 
@@ -21,6 +21,7 @@ drivers/
   ata-pio/              gemini-ata: driver ATA PIO LBA28 primary master (no_std, 6 test host)
   e1000/                gemini-e1000: registri, descrittori e helper e1000 82540EM (no_std, 6 test host)
 crates/
+  gemini-abi/           ABI syscall kernel/userspace: numeri, errori, wrapper (no_std)
   gemini-memory/        memory map Limine, PMM bitmap, indici page table (no_std, 16 test host)
   gemini-alloc/         allocatore free-list (no_std, 8 test host)
   gemini-shell/         line editor, cronologia, parser comandi (no_std, 15 test host)
@@ -37,6 +38,9 @@ kernel/src/
   pci.rs                scansione PCI (0xCF8/0xCFC), ricerca e1000 8086:100E, BAR0
   net/mod.rs            stack di rete nel kernel, stato, DHCP, ping, DNS, TCP/HTTP, firewall
   net/e1000.rs          driver kernel e1000: MMIO, reset, MAC, ring RX/TX, DMA, polling
+  proc/mod.rs           task kernel terminale, task utenti, scheduler preemptivo, syscall, cambio contesto
+  proc/elf.rs           loader ELF64 con validazione header e segmenti PT_LOAD
+  proc/uaccess.rs       validazione puntatori e copia sicura da userspace
   bootui.rs             schermata di panico
   pmm.rs                PMM bitmap statica da 4 GiB
   paging.rs             page table proprie per heap, MMIO APIC e finestra MMIO e1000
@@ -46,7 +50,8 @@ kernel/src/
   input.rs              coda eventi tastiera
   sync.rs               sync primitive minime
   arch/x86_64/          port.rs, gdt.rs, idt.rs, pic.rs, apic.rs
-boot/limine.conf        configurazione Limine
+boot/limine.conf        configurazione Limine (kernel + modulo user-selftest.elf)
+services/user-selftest/  ELF di test Ring 3 (mode 0: hello+exit 42; mode 1: fault isolato)
 scripts/                build-iso.sh, make-disk.sh, run-qemu.sh
 tests/boot_qemu.sh      test QEMU BIOS/UEFI a due avvii (tastiera, terminale, filesystem, rete, persistenza)
 docs/                   documentazione e screenshot reali

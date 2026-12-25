@@ -12,10 +12,20 @@ use crate::sync::SyncUnsafeCell;
 
 /// Kernel code selector (`0x08`).
 pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
+/// Kernel data selector (`0x10`), used as SS in kernel-mode frames.
+pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
 /// TSS selector (`0x18`).
 pub const TSS_SELECTOR: u16 = 0x18;
+/// User code selector, ring 3 (`0x28 | 3 = 0x2B`).
+pub const USER_CODE_SELECTOR: u16 = 0x28;
+/// User data selector, ring 3 (`0x30 | 3 = 0x33`).
+pub const USER_DATA_SELECTOR: u16 = 0x30;
+/// User code selector with RPL 3, as loaded into CS on iretq.
+pub const USER_CS: u16 = USER_CODE_SELECTOR | 3;
+/// User data selector with RPL 3, as loaded into SS/DS on iretq.
+pub const USER_DS: u16 = USER_DATA_SELECTOR | 3;
 
-const GDT_ENTRIES: usize = 5;
+const GDT_ENTRIES: usize = 7;
 const TSS_SIZE: usize = 104;
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
 const NMI_STACK_SIZE: usize = 8 * 1024;
@@ -30,6 +40,15 @@ impl Tss {
     const fn new() -> Self {
         Self {
             bytes: [0; TSS_SIZE],
+        }
+    }
+
+    /// Set the ring 3 -> ring 0 kernel stack pointer (TSS offset 4).
+    fn set_rsp0(&mut self, stack_top: u64) {
+        // SAFETY: bytes 4..12 are inside the TSS buffer; write_unaligned
+        // handles the packed TSS layout.
+        unsafe {
+            core::ptr::write_unaligned(self.bytes.as_mut_ptr().add(4).cast::<u64>(), stack_top);
         }
     }
 
@@ -92,6 +111,7 @@ pub fn init() {
         let nmi_base = NMI_STACK.get() as u64;
         let df_top = (df_base + DOUBLE_FAULT_STACK_SIZE as u64) & !0xF;
         let nmi_top = (nmi_base + NMI_STACK_SIZE as u64) & !0xF;
+        tss.set_rsp0(0);
         tss.set_ist(0, df_top); // IST1: #DF
         tss.set_ist(1, nmi_top); // IST2: NMI
         tss.set_iomap_base(TSS_SIZE as u16);
@@ -112,6 +132,8 @@ pub fn init() {
         gdt[2] = 0x00CF_9200_0000_FFFF; // kernel data, flat (D/B=1, G=1)
         gdt[3] = low;
         gdt[4] = high;
+        gdt[5] = 0x00AF_FA00_0000_FFFF; // user code, 64-bit (L=1, DPL=3)
+        gdt[6] = 0x00CF_F200_0000_FFFF; // user data, flat (D/B=1, DPL=3)
 
         let pointer = GdtPointer {
             limit: (GDT_ENTRIES * size_of::<u64>() - 1) as u16,
@@ -135,6 +157,16 @@ pub fn init() {
             options(nostack)
         );
         asm!("ltr ax", in("ax") TSS_SELECTOR, options(nostack));
+    }
+}
+
+/// Set the TSS `rsp0` stack pointer used when an interrupt or syscall enters
+/// the kernel from Ring 3. Must be called on every process switch.
+pub fn set_kernel_stack(stack_top: u64) {
+    // SAFETY: single boot CPU; the TSS is owned by the kernel and is not being
+    // read by the CPU while we update the field.
+    unsafe {
+        (*TSS.get()).set_rsp0(stack_top);
     }
 }
 

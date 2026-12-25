@@ -11,6 +11,8 @@ LIMINE_SHA256="112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30"
 LIMINE_URL="https://github.com/Limine-Bootloader/Limine/releases/download/v${LIMINE_VERSION}/limine-binary.tar.xz"
 
 TARGET="x86_64-unknown-none"
+SELFTEST_DIR="$ROOT/services/user-selftest"
+USER_TARGET_DIR="$ROOT/build/user-target"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
 if [ -z "$VERSION" ]; then
     echo "error: cannot read workspace version from Cargo.toml" >&2
@@ -65,6 +67,18 @@ for f in limine limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin BOOTX64.EF
     fi
 done
 
+# --- Userspace self-test ELF (Ring 3) --------------------------------------
+echo "==> Building user-selftest (Ring 3 ELF) for ${TARGET}"
+(cd "$SELFTEST_DIR" && \
+    RUSTFLAGS="-C code-model=small -C relocation-model=static" \
+    CARGO_TARGET_DIR="$USER_TARGET_DIR" \
+    cargo build --locked --release --offline --target "$TARGET")
+SELFTEST_ELF="$USER_TARGET_DIR/$TARGET/release/user-selftest"
+if [ ! -f "$SELFTEST_ELF" ]; then
+    echo "error: user-selftest binary not found at $SELFTEST_ELF" >&2
+    exit 1
+fi
+
 # --- Kernel ----------------------------------------------------------------
 echo "==> Building gemini-kernel ${VERSION} for ${TARGET}"
 cargo build --locked --release -p gemini-kernel --target "$TARGET"
@@ -80,6 +94,7 @@ echo "==> Staging ISO tree"
 rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
 cp "$KERNEL" "$ISO_ROOT/boot/gemini-kernel"
+cp "$SELFTEST_ELF" "$ISO_ROOT/boot/user-selftest.elf"
 cp boot/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
 cp "$LIMINE_DIR/limine-bios.sys" "$LIMINE_DIR/limine-bios-cd.bin" \
    "$LIMINE_DIR/limine-uefi-cd.bin" "$ISO_ROOT/boot/limine/"

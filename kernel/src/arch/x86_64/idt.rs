@@ -19,13 +19,16 @@ global_asm!(include_str!("../../../../arch/x86_64/isr.S"));
 unsafe extern "C" {
     static isr_stub_table: [u64; 48];
     fn isr_reserved_stub();
+    fn isr_syscall_stub();
+    fn isr_yield_stub();
 }
 
 /// Saved integer registers and interrupt frame, in stack order.
 ///
 /// The field order matches the pushes in `isr_common`: `r15` is at the lowest
 /// address, followed by the other registers, the vector, the error code and
-/// the frame pushed by the CPU. Only ring 0 frames exist in milestone 0.2.
+/// the frame pushed by the CPU. `rsp` and `ss` exist only when the CPU came
+/// from Ring 3 (privilege change); for Ring 0 frames they are not valid.
 #[repr(C)]
 pub struct InterruptFrame {
     pub r15: u64,
@@ -48,6 +51,8 @@ pub struct InterruptFrame {
     pub rip: u64,
     pub cs: u64,
     pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
 }
 
 #[repr(C, align(16))]
@@ -74,11 +79,17 @@ impl IdtEntry {
     };
 
     fn new(handler: u64, ist: u8) -> Self {
+        Self::with_attr(handler, ist, 0x8E)
+    }
+
+    /// Build a 64-bit interrupt gate with an explicit type/attribute byte
+    /// (`0x8E` = present, DPL 0; `0xEE` = present, DPL 3).
+    fn with_attr(handler: u64, ist: u8, type_attr: u8) -> Self {
         Self {
             offset_low: handler as u16,
             selector: KERNEL_CODE_SELECTOR,
             ist: ist & 0x7,
-            type_attr: 0x8E, // present, DPL 0, 64-bit interrupt gate
+            type_attr,
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
             _zero: 0,
@@ -115,6 +126,9 @@ pub fn init() {
         };
         *entry = IdtEntry::new(handler, ist);
     }
+    // Syscall gate (vector 128, DPL 3) and kernel yield (vector 129, DPL 0).
+    idt[128] = IdtEntry::with_attr(isr_syscall_stub as *const () as usize as u64, 0, 0xEE);
+    idt[129] = IdtEntry::new(isr_yield_stub as *const () as usize as u64, 0);
     let pointer = IdtPointer {
         limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,
         base: idt.as_ptr() as u64,
@@ -148,28 +162,49 @@ pub fn breakpoints() -> u64 {
 }
 
 /// Rust side of the common interrupt path called from `isr_common`.
+///
+/// Returns the frame to resume: the same pointer, or the saved frame of
+/// another task after a context switch (scheduler in `crate::proc`).
 #[unsafe(no_mangle)]
-pub extern "C" fn gemini_interrupt_dispatch(frame: &mut InterruptFrame) {
-    match frame.vector {
+pub extern "C" fn gemini_interrupt_dispatch(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+    // SAFETY: `isr_common` passes a valid pointer to the frame on the current
+    // kernel stack; interrupts are disabled in the interrupt gate.
+    let vector = unsafe { (*frame).vector };
+    match vector {
         // Breakpoint: trap that can resume after the `int3` instruction.
         3 => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+            frame
         }
         32 => {
             timer::on_irq();
             pic::eoi(0);
+            crate::proc::on_timer(frame)
         }
         33 => {
             input::on_irq();
             pic::eoi(1);
+            frame
         }
+        128 => crate::proc::on_syscall(frame),
+        129 => crate::proc::on_yield(frame),
         34..=47 => {
             // Unexpected PIC IRQ: mask that line so it cannot storm.
-            let irq = (frame.vector - 32) as u8;
+            let irq = (vector - 32) as u8;
             pic::mask(irq);
             pic::eoi(irq);
+            frame
         }
-        _ => fatal_exception(frame),
+        _ => {
+            // A fault raised in Ring 3 kills only the current process; a fault
+            // in Ring 0 is fatal for the kernel.
+            if unsafe { (*frame).cs & 3 } == 3 {
+                crate::proc::on_user_exception(frame)
+            } else {
+                // SAFETY: frame is valid for the duration of the handler.
+                fatal_exception(unsafe { &*frame })
+            }
+        }
     }
 }
 

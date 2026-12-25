@@ -1,6 +1,6 @@
 # Progettazione del servizio AI userspace (milestone 0.6)
 
-> **Stato: PROGETTAZIONE, NON IMPLEMENTATO.** Base verificata: GEMINI-OS **0.5.0** (112 test host, 126 controlli QEMU BIOS/UEFI). In questo documento non c'è codice 0.6: `services/ai-service/` non esiste, non esiste il crate TLS, non esiste il percorso di rete per i processi. Il documento dice cosa manca, in che ordine va costruito e come si verifica. La prima parte di questo milestone sono i **prerequisiti di piattaforma**; il servizio AI viene dopo.
+> **Stato: IMPLEMENTAZIONE IN CORSO — 0.6-A1 fatto.** Base verificata: GEMINI-OS **0.5.0** (112 test host, 126 controlli QEMU BIOS/UEFI) più **0.6-A1** (processi Ring 3, scheduler, ELF loader, syscall `exit`/`write`/`getpid`/`yield`; 132 controlli QEMU BIOS/UEFI). `services/ai-service/`, il crate TLS, IPC, socket API, HTTP/1.1, JSON e RTC/CSPRNG **non esistono ancora**: restano da fare nelle fasi 0.6-A2..A5 e 0.6-B. Il documento dice cosa manca, in che ordine va costruito e come si verifica.
 
 Documenti collegati: [AI.md](AI.md) (requisiti e configurazione prevista), [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [ROADMAP.md](ROADMAP.md), [COMPATIBILITY.md](COMPATIBILITY.md), [TESTING.md](TESTING.md).
 
@@ -37,8 +37,8 @@ Il servizio offre: selettore provider deterministico, chat con streaming, cronol
 
 | # | Prerequisito | Stato in 0.5.0 | Blocca il 0.6? |
 |---|---|---|---|
-| P1 | Scheduler e processi Ring 3, memoria per processo, ELF loader | Mancante | **Sì** |
-| P2 | Syscall ABI con validazione di puntatori e lunghezze | Mancante | **Sì** |
+| P1 | Scheduler e processi Ring 3, memoria per processo, ELF loader | **Fatto in 0.6-A1** | **Sì** |
+| P2 | Syscall ABI con validazione di puntatori e lunghezze | **Parziale in 0.6-A1**: `exit`, `write`, `getpid`, `yield`; mancano IPC, socket, file | **Sì** |
 | P3 | IPC tra processi (canali con handle/capability) e supervisore minimo | Mancante | **Sì** |
 | P4 | Socket API per processi e TCP adatto a WAN (più connessioni, ritrasmissione, flusso) | Mancante / parziale | **Sì** |
 | P5 | Client HTTP/1.1 con chunked, streaming, timeout e limiti | Mancante | **Sì** |
@@ -171,7 +171,7 @@ Ring 0 (kernel)
 
 ## 8. Verifica e test (fase 0.6-C)
 
-Nessun test 0.6 è stato eseguito: questa sezione è il piano. Ogni fase 0.6-A/0.6-B deve aggiungere test reali e log a [TESTING.md](TESTING.md) prima di dichiararsi fatta.
+0.6-A1 è stato eseguito e documentato in [TESTING.md](TESTING.md) (132 controlli QEMU BIOS/UEFI, fault in Ring 3 isolato al processo). Le fasi 0.6-A2..A5 e 0.6-B non hanno ancora test: ogni fase deve aggiungere test reali e log a [TESTING.md](TESTING.md) prima di dichiararsi fatta.
 
 ### 8.1 Test host (senza QEMU, senza segreti)
 
