@@ -5,6 +5,8 @@ use core::arch::asm;
 use core::panic::PanicInfo;
 use core::ptr;
 
+mod memory;
+
 const COM1: u16 = 0x3F8;
 const LIMINE_COMMON_MAGIC_0: u64 = 0xc7b1dd30df4c8b88;
 const LIMINE_COMMON_MAGIC_1: u64 = 0x0a82e883a194f07b;
@@ -91,11 +93,7 @@ static LIMINE_REQUESTS_START: [u64; 4] = [
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
-static LIMINE_BASE_REVISION: [u64; 3] = [
-    0xf9562b2d5c95a6c8,
-    0x6a7b384944536bdc,
-    3,
-];
+static LIMINE_BASE_REVISION: [u64; 3] = [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 3];
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
@@ -138,10 +136,7 @@ static mut FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest {
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
-static LIMINE_REQUESTS_END: [u64; 2] = [
-    0xadc0e0531bb10d03,
-    0x9572709f31764c62,
-];
+static LIMINE_REQUESTS_END: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
 
 #[inline]
 unsafe fn outb(port: u16, value: u8) {
@@ -286,6 +281,39 @@ fn report_memmap() {
     serial_write("\n");
 }
 
+fn report_allocator() {
+    let response = unsafe { ptr::read_volatile(ptr::addr_of!(MEMMAP_REQUEST.response)) };
+    if response.is_null() {
+        serial_write("Physical frame allocator: memory map unavailable\\n");
+        return;
+    }
+
+    let count = unsafe { ptr::read_volatile(ptr::addr_of!((*response).entry_count)) };
+    let entries = unsafe { ptr::read_volatile(ptr::addr_of!((*response).entries)) };
+    if entries.is_null() || count == 0 || count > 4096 {
+        serial_write("Physical frame allocator: invalid memory map\\n");
+        return;
+    }
+
+    let mut allocator = memory::FrameAllocator::new(entries.cast(), count as usize);
+    serial_write("First free physical frames: ");
+    let mut found = 0;
+    while found < 3 {
+        let Some(frame) = (unsafe { allocator.next_frame() }) else {
+            break;
+        };
+        if found != 0 {
+            serial_write(", ");
+        }
+        serial_write_hex(frame);
+        found += 1;
+    }
+    if found == 0 {
+        serial_write("none");
+    }
+    serial_write("\\n");
+}
+
 fn report_framebuffer() {
     let response = unsafe { ptr::read_volatile(ptr::addr_of!(FRAMEBUFFER_REQUEST.response)) };
     if response.is_null() {
@@ -342,6 +370,7 @@ pub extern "C" fn _start() -> ! {
     serial_write("Rust bare-metal kernel entry reached.\n");
     report_hhdm();
     report_memmap();
+    report_allocator();
     report_framebuffer();
     serial_write("Milestone 0.3: boot information inspected; allocator not initialized.\n");
     serial_write("Kernel halted safely.\n");
