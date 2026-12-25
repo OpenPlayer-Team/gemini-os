@@ -66,7 +66,10 @@ jobs:
       - name: QEMU UEFI boot test
         run: ./tests/boot_qemu.sh uefi
 
-      - name: Upload ISO and logs
+      - name: QEMU desktop screenshot and navigation test
+        run: ./tests/desktop_qemu.sh
+
+      - name: Upload ISO, logs and desktop screenshots
         uses: actions/upload-artifact@v4
         with:
           name: gemini-os-desktop-repair-validation
@@ -75,5 +78,6 @@ jobs:
             build/*.sha256
             build/*.manifest.txt
             build/logs/*.log
+            build/desktop-screenshots/*.ppm
           if-no-files-found: error
           retention-days: 7
