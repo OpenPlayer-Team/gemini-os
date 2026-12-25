@@ -64,6 +64,23 @@ pub fn init(map: &MemmapResponse) -> Option<AllocatorStats> {
     Some(stats)
 }
 
+/// Current frame counters (all zero before initialisation).
+pub fn stats() -> AllocatorStats {
+    without_interrupts(|| {
+        // SAFETY: interrupts disabled; single CPU; read-only access to the
+        // allocator set up during boot.
+        let slot = unsafe { &*ALLOCATOR.get() };
+        slot.as_ref().map_or(
+            AllocatorStats {
+                frame_count: 0,
+                free_frames: 0,
+                used_frames: 0,
+            },
+            BitmapAllocator::stats,
+        )
+    })
+}
+
 /// Allocate one zeroed 4 KiB physical frame? Frames are NOT zeroed here;
 /// callers that need zeroed memory (page tables) zero it through the HHDM.
 pub fn alloc_frame() -> Option<u64> {

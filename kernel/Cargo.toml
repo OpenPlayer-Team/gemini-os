@@ -21,3 +21,4 @@ gemini-keyboard = { path = "../drivers/keyboard-ps2" }
 gemini-memory = { path = "../crates/gemini-memory" }
 gemini-pit = { path = "../drivers/pit-8253" }
 gemini-serial = { path = "../drivers/serial-16550" }
+gemini-shell = { path = "../crates/gemini-shell" }

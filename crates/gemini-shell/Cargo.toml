@@ -1,0 +1,11 @@
+[package]
+name = "gemini-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "GEMINI-OS terminal line editor, command history and parser (no_std, host-testable)"
+publish = false
+
+[dependencies]

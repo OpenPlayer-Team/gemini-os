@@ -32,6 +32,20 @@ pub enum KeyEvent {
     Enter,
     /// Backspace.
     Backspace,
+    /// Forward Delete (extended keypad Delete).
+    Delete,
+    /// Left arrow.
+    Left,
+    /// Right arrow.
+    Right,
+    /// Up arrow.
+    Up,
+    /// Down arrow.
+    Down,
+    /// Home.
+    Home,
+    /// End.
+    End,
 }
 
 /// Pure decoder for PS/2 scancode set 1 with Shift and Caps Lock state.
@@ -74,8 +88,15 @@ impl ScancodeDecoder {
             return match code {
                 0x1C => Some(KeyEvent::Enter),     // keypad Enter
                 0x35 => Some(KeyEvent::Char('/')), // keypad slash
-                0x1D | 0x38 => None,               // right Ctrl / right Alt
-                _ => None,                         // arrows, Home, End, ...
+                0x47 => Some(KeyEvent::Home),
+                0x48 => Some(KeyEvent::Up),
+                0x4B => Some(KeyEvent::Left),
+                0x4D => Some(KeyEvent::Right),
+                0x4F => Some(KeyEvent::End),
+                0x50 => Some(KeyEvent::Down),
+                0x53 => Some(KeyEvent::Delete),
+                0x1D | 0x38 => None, // right Ctrl / right Alt
+                _ => None,           // other extended keys
             };
         }
         match code {
@@ -405,17 +426,41 @@ mod tests {
     }
 
     #[test]
-    fn extended_keys_are_decoded_or_ignored() {
+    fn extended_keys_decode_navigation_and_enter() {
         let mut decoder = ScancodeDecoder::new();
         assert_eq!(decoder.feed(0xE0), None);
         assert_eq!(decoder.feed(0x1C), Some(KeyEvent::Enter)); // keypad Enter
-        // Extended arrow key: ignored but must not leak the prefix.
-        assert_eq!(decoder.feed(0xE0), None);
-        assert_eq!(decoder.feed(0x48), None);
+        let extended = [
+            (0x4B, KeyEvent::Left),
+            (0x4D, KeyEvent::Right),
+            (0x48, KeyEvent::Up),
+            (0x50, KeyEvent::Down),
+            (0x47, KeyEvent::Home),
+            (0x4F, KeyEvent::End),
+            (0x53, KeyEvent::Delete),
+        ];
+        for (code, expected) in extended {
+            assert_eq!(decoder.feed(0xE0), None);
+            assert_eq!(decoder.feed(code), Some(expected));
+            assert_eq!(decoder.feed(0xE0), None);
+            assert_eq!(decoder.feed(code | 0x80), None, "release code ignored");
+        }
+        // The prefix must not leak into the next normal key.
         assert_eq!(decoder.feed(0x22), Some(KeyEvent::Char('g')));
-        // Extended release codes are ignored too.
+    }
+
+    #[test]
+    fn unknown_extended_codes_are_ignored() {
+        let mut decoder = ScancodeDecoder::new();
         assert_eq!(decoder.feed(0xE0), None);
-        assert_eq!(decoder.feed(0x9C), None);
+        assert_eq!(decoder.feed(0x1D), None); // right Ctrl
+        assert_eq!(decoder.feed(0xE0), None);
+        assert_eq!(decoder.feed(0x38), None); // right Alt
+        assert_eq!(decoder.feed(0xE0), None);
+        assert_eq!(decoder.feed(0x1C | 0x80), None);
+        assert_eq!(decoder.feed(0xE0), None);
+        assert_eq!(decoder.feed(0x99), None);
+        assert_eq!(decoder.feed(0x22), Some(KeyEvent::Char('g')));
     }
 
     #[test]

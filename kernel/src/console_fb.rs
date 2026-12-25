@@ -1,11 +1,13 @@
-//! Framebuffer text console with scrolling, boot log and keyboard echo.
+//! Framebuffer text console with scrolling, boot log and editable input line.
 //!
-//! GEMINI-OS 0.2 replaces the milestone 0.1 boot report card with a real text
-//! console: a fixed 78x45 ASCII grid rendered with the 8x8 font (scale 2 on
-//! 1280x800). Boot lines and typed input scroll when the grid is full. The
-//! console is a kernel view, not a desktop environment.
+//! GEMINI-OS 0.3 renders a fixed 78x45 ASCII grid with the 8x8 font (scale 2 on
+//! 1280x800). Boot lines, terminal output and the editable input line scroll
+//! when the grid is full. The input line never wraps: the prompt takes 8 cells
+//! and the line holds at most 69 characters. The console is a kernel terminal,
+//! not a desktop environment.
 
 use gemini_framebuffer::{Color, Framebuffer, GLYPH_HEIGHT, GLYPH_WIDTH, TextGrid, text_width};
+use gemini_shell::LINE_MAX;
 
 use crate::bootlog::Level;
 use crate::sync::SyncUnsafeCell;
@@ -38,6 +40,10 @@ struct ConsoleState {
     grid: TextGrid<COLS, ROWS>,
     scale: usize,
     active: bool,
+    /// Grid row that holds the prompt of the editable input line.
+    line_row: usize,
+    /// Grid column where the editable input text starts (after the prompt).
+    line_col: usize,
 }
 
 const fn new_state() -> ConsoleState {
@@ -46,6 +52,8 @@ const fn new_state() -> ConsoleState {
         grid: TextGrid::new(),
         scale: 1,
         active: false,
+        line_row: 0,
+        line_col: 0,
     }
 }
 
@@ -98,10 +106,12 @@ pub fn init(fb: Framebuffer) {
     console.grid.clear();
     console.scale = scale.max(1);
     console.active = scale > 0;
+    console.line_row = 0;
+    console.line_col = 0;
     if console.active {
         console
             .grid
-            .write_str("GEMINI-OS kernel console - boot log", STYLE_DIM);
+            .write_str("GEMINI-OS terminal - boot log", STYLE_DIM);
         console.grid.newline();
     }
 }
@@ -122,46 +132,76 @@ pub fn log_line(level: Level, text: &str) {
     console.grid.newline();
 }
 
-/// Write the shell prompt at the cursor without redrawing.
+/// Write the terminal prompt and remember where the input text starts.
+///
+/// Does not redraw; call [`redraw`] afterwards or use [`update_input`].
 pub fn prompt() {
     let console = state();
     if !console.active {
         return;
     }
     console.grid.write_str(PROMPT, STYLE_LIME);
+    console.line_row = console.grid.row();
+    console.line_col = console.grid.col();
 }
 
-/// Echo one typed character and redraw.
-pub fn type_char(ch: char) {
-    if !(ch.is_ascii_graphic() || ch == ' ') {
-        return;
-    }
+/// Replace the editable input line with `text` and place the cursor at
+/// character offset `cursor` after the prompt, then redraw.
+///
+/// The whole input area (prompt end to column [`LINE_MAX`]) is cleared first
+/// so the line never wraps and editing in the middle leaves no stale cells.
+pub fn update_input(text: &str, cursor: usize) {
     let console = state();
     if !console.active {
         return;
     }
-    console.grid.put_char(ch as u8, STYLE_TEXT);
-    redraw();
-}
-
-/// Erase the last typed character and redraw.
-pub fn erase_char() {
-    let console = state();
-    if !console.active {
-        return;
+    let row = console.line_row.min(ROWS - 1);
+    let col = console.line_col.min(COLS - 1);
+    console.grid.set_cursor(row, col);
+    for _ in 0..LINE_MAX {
+        console.grid.put_char(b' ', STYLE_TEXT);
     }
-    console.grid.backspace();
+    console.grid.set_cursor(row, col);
+    console.grid.write_str(text, STYLE_TEXT);
+    let cursor_col = (col + cursor).min(COLS - 1);
+    console.grid.set_cursor(row, cursor_col);
     redraw();
 }
 
-/// Finish the input line: newline, fresh prompt, redraw.
-pub fn finish_line() {
+/// Finish the input line: move to the next row (scrolling when needed).
+///
+/// Does not redraw; terminal output or a new prompt follows.
+pub fn end_line() {
     let console = state();
     if !console.active {
         return;
     }
     console.grid.newline();
-    console.grid.write_str(PROMPT, STYLE_LIME);
+}
+
+/// Print one output line on the console and redraw.
+pub fn print_line(text: &str) {
+    let console = state();
+    if !console.active {
+        return;
+    }
+    console.grid.write_str(text, STYLE_TEXT);
+    console.grid.newline();
+    redraw();
+}
+
+/// Clear the grid, print the terminal banner and a fresh prompt, redraw.
+pub fn clear_screen() {
+    let console = state();
+    if !console.active {
+        return;
+    }
+    console.grid.clear();
+    console
+        .grid
+        .write_str("GEMINI-OS terminal - type 'help' for commands", STYLE_DIM);
+    console.grid.newline();
+    prompt();
     redraw();
 }
 
@@ -214,7 +254,7 @@ pub fn redraw() {
         LIME,
         header_scale,
     );
-    let right = "KERNEL CONSOLE | x86_64";
+    let right = "TERMINAL | x86_64";
     let right_w = text_width(right, 1);
     if w > title_x + right_w + 60 {
         fb.draw_text(
@@ -278,7 +318,7 @@ pub fn redraw() {
     fb.draw_text(
         16,
         footer_y as isize,
-        "Milestone 0.2 | GDT/IDT | PIC 8259 | PIT 100 Hz | PS/2 IRQ1 | PMM + heap",
+        "Milestone 0.3 | terminal | line editor | history | PIT 100 Hz | PS/2 IRQ1",
         MUTED,
         1,
     );

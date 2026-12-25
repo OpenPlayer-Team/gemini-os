@@ -66,6 +66,20 @@ impl<const COLS: usize, const ROWS: usize> TextGrid<COLS, ROWS> {
         self.col
     }
 
+    /// Move the cursor to `(row, col)`, clamped to the grid bounds.
+    ///
+    /// A zero-sized grid keeps the cursor at `(0, 0)`. Moving the cursor does
+    /// not change any cell.
+    pub fn set_cursor(&mut self, row: usize, col: usize) {
+        if ROWS == 0 || COLS == 0 {
+            self.row = 0;
+            self.col = 0;
+            return;
+        }
+        self.row = row.min(ROWS - 1);
+        self.col = col.min(COLS - 1);
+    }
+
     /// All rows of the grid.
     pub fn cells(&self) -> &[[Cell; COLS]; ROWS] {
         &self.cells
@@ -261,6 +275,28 @@ mod tests {
         assert_eq!(grid.row(), 0);
         assert_eq!(grid.col(), 0);
         assert_eq!(grid.cell(0, 0), Some(Cell::blank()));
+    }
+
+    #[test]
+    fn set_cursor_moves_and_clamps_without_changing_cells() {
+        let mut grid = TextGrid::<6, 3>::new();
+        grid.write_str("ab", STYLE_DEFAULT);
+        grid.set_cursor(2, 4);
+        assert_eq!(grid.row(), 2);
+        assert_eq!(grid.col(), 4);
+        grid.set_cursor(99, 99);
+        assert_eq!(grid.row(), 2);
+        assert_eq!(grid.col(), 5);
+        grid.set_cursor(0, 1);
+        grid.write_str("Z", STYLE_DEFAULT);
+        assert_eq!(row_text(&grid, 0), "aZ    ");
+        assert_eq!(grid.row(), 0);
+        assert_eq!(grid.col(), 2);
+        assert_eq!(grid.cell(2, 4), Some(Cell::blank()));
+        let mut empty = TextGrid::<0, 0>::new();
+        empty.set_cursor(5, 5);
+        assert_eq!(empty.row(), 0);
+        assert_eq!(empty.col(), 0);
     }
 
     #[test]

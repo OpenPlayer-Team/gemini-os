@@ -1,9 +1,11 @@
-//! GEMINI-OS 0.2.0 kernel entry point.
+//! GEMINI-OS 0.3.0 kernel entry point.
 //!
 //! Bare-metal x86_64 kernel loaded by Limine (protocol base revision 6).
-//! Milestone 0.2 adds memory management (bitmap PMM, own page tables for the
-//! heap, free-list heap), own GDT/TSS and IDT, PIC remapping, PIT timer, PS/2
-//! keyboard on IRQ1 and a framebuffer text console with scrolling.
+//! Milestone 0.3 adds an interactive terminal: editable input line with cursor,
+//! in-memory command history, built-in commands and an editable console view.
+//! Milestone 0.2 provides memory management (bitmap PMM, own page tables for
+//! the heap, free-list heap), own GDT/TSS and IDT, PIC remapping, PIT timer,
+//! PS/2 keyboard on IRQ1 and the framebuffer text console.
 
 #![no_std]
 #![no_main]
@@ -23,6 +25,7 @@ mod memory;
 mod paging;
 mod pmm;
 mod sync;
+mod terminal;
 mod timer;
 
 use core::fmt::Write as _;
@@ -33,6 +36,7 @@ use gemini_keyboard::KeyEvent;
 use gemini_memory::pmm::PAGE_SIZE;
 use gemini_memory::{MemoryAccumulator, MemoryRegion};
 use gemini_serial::DEFAULT_BAUD;
+use gemini_shell::LineEditor;
 
 use crate::bootlog::{BootLog, FixedString};
 use crate::sync::SyncUnsafeCell;
@@ -55,47 +59,6 @@ fn halt_forever() -> ! {
         unsafe {
             core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
         }
-    }
-}
-
-/// Fixed-capacity line buffer for console input.
-struct InputLine {
-    bytes: [u8; 96],
-    len: usize,
-}
-
-impl InputLine {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; 96],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, ch: char) -> bool {
-        if !ch.is_ascii() || self.len >= self.bytes.len() {
-            return false;
-        }
-        self.bytes[self.len] = ch as u8;
-        self.len += 1;
-        true
-    }
-
-    fn pop(&mut self) -> Option<u8> {
-        if self.len == 0 {
-            None
-        } else {
-            self.len -= 1;
-            Some(self.bytes[self.len])
-        }
-    }
-
-    fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
 }
 
@@ -392,42 +355,58 @@ pub extern "C" fn _start() -> ! {
     }
 
     log.ok(format_args!(
+        "Terminal: line editor ready (max {} chars, history {} entries)",
+        gemini_shell::LINE_MAX,
+        gemini_shell::HISTORY_CAPACITY
+    ));
+    log.ok(format_args!(
         "Kernel: GEMINI-OS {VERSION} x86_64, interrupts active"
     ));
 
+    console_fb::print_line("Type 'help' for commands. Line editing and history are active.");
     console_fb::prompt();
     console_fb::redraw();
     console::println_fmt(format_args!(
-        "GEMINI-OS:BOOT_OK version={VERSION} arch=x86_64 mode=console"
+        "GEMINI-OS:BOOT_OK version={VERSION} arch=x86_64 mode=terminal"
     ));
 
-    // Interactive console loop: wake on IRQ0/IRQ1 and consume key events.
-    let mut line = InputLine::new();
+    // Interactive terminal loop: wake on IRQ0/IRQ1 and consume key events.
+    let mut editor = LineEditor::new();
     loop {
         // SAFETY: interrupts are enabled; hlt wakes on the next IRQ.
         unsafe {
             core::arch::asm!("sti; hlt", options(nomem, nostack));
         }
         while let Some(event) = input::pop() {
-            match event {
-                KeyEvent::Char(ch) => {
-                    if line.push(ch) {
-                        console_fb::type_char(ch);
-                    }
-                }
-                KeyEvent::Backspace => {
-                    if line.pop().is_some() {
-                        console_fb::erase_char();
-                    }
-                }
+            let redraw = match event {
+                KeyEvent::Char(ch) => editor.insert(ch),
+                KeyEvent::Backspace => editor.backspace(),
+                KeyEvent::Delete => editor.delete(),
+                KeyEvent::Left => editor.move_left(),
+                KeyEvent::Right => editor.move_right(),
+                KeyEvent::Home => editor.move_home(),
+                KeyEvent::End => editor.move_end(),
+                KeyEvent::Up => editor.history_prev(),
+                KeyEvent::Down => editor.history_next(),
                 KeyEvent::Enter => {
+                    let submitted = editor.accept();
                     console::println_fmt(format_args!(
                         "[gemini] Console input: \"{}\"",
-                        line.as_str()
+                        submitted.as_str()
                     ));
-                    line.clear();
-                    console_fb::finish_line();
+                    console_fb::end_line();
+                    match terminal::execute(submitted.as_str(), editor.history()) {
+                        terminal::Outcome::Continue => {
+                            console_fb::prompt();
+                            console_fb::redraw();
+                        }
+                        terminal::Outcome::Clear => console_fb::clear_screen(),
+                    }
+                    false
                 }
+            };
+            if redraw {
+                console_fb::update_input(editor.text(), editor.cursor());
             }
         }
     }
