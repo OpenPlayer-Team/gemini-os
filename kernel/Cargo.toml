@@ -1,0 +1,20 @@
+[package]
+name = "gemini-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "GEMINI-OS bare-metal x86_64 kernel (Limine boot protocol)"
+publish = false
+
+[[bin]]
+name = "gemini-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+gemini-framebuffer = { path = "../drivers/framebuffer" }
+gemini-memory = { path = "../crates/gemini-memory" }
+gemini-serial = { path = "../drivers/serial-16550" }

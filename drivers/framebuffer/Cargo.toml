@@ -1,0 +1,13 @@
+[package]
+name = "gemini-framebuffer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Linear 32-bpp RGB framebuffer drawing primitives for GEMINI-OS"
+publish = false
+
+[lib]
+name = "gemini_framebuffer"
+path = "src/lib.rs"

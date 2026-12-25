@@ -1,0 +1,3 @@
+[target.x86_64-unknown-none]
+# The kernel is linked in the top 2 GiB of the address space (Limine protocol).
+rustflags = ["-C", "code-model=kernel", "-C", "relocation-model=static"]

@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gemini-memory",
+    "drivers/framebuffer",
+    "drivers/serial-16550",
+    "kernel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["OpenPlayer Team"]
+repository = "https://github.com/OpenPlayer-Team/gemini-os"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = false
