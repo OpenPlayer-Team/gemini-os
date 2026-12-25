@@ -6,7 +6,7 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 |---|---|---|
 | **0.1** | Kernel x86_64 con boot verificato in QEMU e VirtualBox | **Completato in QEMU (BIOS e UEFI)**; VirtualBox **non verificato**; hardware reale non verificato |
 | **0.2** | Memoria (allocatore, PMM/paging), GDT/IDT, interrupt, timer, seriale, framebuffer, tastiera | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
-| **0.3** | Terminale e input (terminale interattivo, driver tastiera, modalità terminale) | Pianificato — non implementato |
+| **0.3** | Terminale e input (terminale interattivo, driver tastiera, modalità terminale) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
 | **0.4** | Filesystem e storage (driver disco, filesystem, permessi, test) | Pianificato — non implementato |
 | **0.5** | Networking e servizi (stack TCP/IP, configurazione, servizi, firewall) | Pianificato — non implementato |
 | **0.6** | Assistente AI: servizio userspace separato, Ollama e Gemini, provider selector, streaming, cronologia, segreti protetti | Pianificato — solo progetto in [AI.md](AI.md) |
@@ -14,6 +14,16 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 | **0.8** | Porting ARMv6 Raspberry Pi 1 Model B/B+: kernel ARM1176JZF-S/ARMv6ZK, immagine microSD `.img`, test | Pianificato — solo analisi in [RASPBERRY_PI_1.md](RASPBERRY_PI_1.md) |
 | **0.9** | Installer e immagini distribuite (ISO, disco virtuale, microSD) con checksum | Pianificato — non implementato |
 | **1.0** | Release stabile solo dopo tutti i test previsti | Non raggiunto |
+
+## Dettaglio 0.3.0 (fatto)
+
+- Terminale interattivo nella console framebuffer 78x45 con prompt `gemini> ` e riga modificabile: cursore mobile, inserimento in mezzo alla riga, Backspace, Delete, frecce sinistra/destra, Home, End. Limite riga 69 caratteri (la riga non va a capo).
+- Cronologia in memoria da 16 voci: Up/Down per scorrere, bozza ripristinata con Down dopo l'ultima voce, righe vuote e duplicati consecutivi non salvati, voce più vecchia scartata quando piena. Non è persistente.
+- Comandi built-in reali: `help`, `mem` (frame PMM e heap), `ticks`, `uptime`, `version`, `history`, `echo TEXT`, `clear`. Comando sconosciuto con messaggio. Output replicato sul seriale con `[terminal]`.
+- Decoder PS/2 esteso con frecce, Home, End, Delete; 7 test host.
+- Nuovo crate `crates/gemini-shell` con 15 test host; console con `update_input`/`clear_screen`; cursore `TextGrid::set_cursor`.
+- Test QEMU BIOS e UEFI: 45 controlli + tastiera + terminale, con editing reale via `sendkey`, comandi reali, cronologia, `clear` e scrolling; screenshot `docs/images/terminal-0.3.0.png`.
+- 69 test host totali; documentazione, CI e CHANGELOG aggiornati.
 
 ## Dettaglio 0.2.0 (fatto)
 
@@ -32,13 +42,13 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 - Test automatico QEMU con timeout e log seriale: BIOS e UEFI superati.
 - CI, documentazione e modulo AI/Raspberry Pi solo come progetto (nessuna implementazione finta).
 
-## Prossima attività (0.3)
+## Prossima attività (0.4)
 
-1. Terminale interattivo sulla console testuale: comandi built-in reali (per esempio `help`, `mem`, `ticks`, `uptime`, `clear`, `halt`/riavvio da definire) con output derivato dallo stato del kernel.
-2. Line editing: cursore modificabile nella riga (frecce sinistra/destra, Home/End se decodificati), cancellazione, limite di lunghezza, cronologia comandi in memoria.
-3. Separazione chiara tra console di boot e modalità terminale (selezione via cmdline o comando); layout tastiera documentato (US).
-4. Test host per il parser/editore di riga e la cronologia; test QEMU che inviano comandi reali e verificano l'output; screenshot aggiornato.
-5. Aggiornare report di test, matrice di compatibilità, architettura e CHANGELOG con prove reali.
+1. Driver disco reale per QEMU: ATA PIO su controller IDE (BIOS) o virtio-blk PCI, con lettura/scrittura di settori e test host della logica di decodifica/comandi.
+2. Filesystem semplice e documentato (superblocco, directory, file, permessi, coerenza) con test host su immagine in memoria.
+3. Integrazione con il terminale: nuovi comandi che leggono e scrivono davvero il filesystem (per esempio elenco file, lettura, scrittura, rimozione) e output derivato dai dati su disco.
+4. Immagine disco dedicata in `build/` con checksum e manifest; test QEMU che montano il disco, eseguono comandi e verificano la persistenza dopo il riavvio.
+5. Aggiornare test, matrice di compatibilità, architettura, sicurezza (permessi e corruzione) e CHANGELOG con prove reali. VirtualBox e hardware reale restano non verificati.
 
 ## Criteri di uscita per ogni milestone
 

@@ -5,7 +5,6 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 ## [Unreleased]
 
 ### Planned
-- 0.3: terminale interattivo con comandi, line editing, cronologia
 - 0.4: filesystem e storage
 - 0.5: networking e servizi
 - 0.6: servizio AI userspace per Ollama e Google Gemini
@@ -13,6 +12,40 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 - 0.8: port ARMv6 Raspberry Pi 1
 - 0.9: installer e immagini distribuite
 - 1.0: release stabile solo dopo tutti i test previsti
+
+## [0.3.0] - 2026-12-25
+
+Terzo milestone: terminale interattivo con editor di riga, cronologia in memoria e comandi built-in reali. Verificato in QEMU BIOS e UEFI; VirtualBox e hardware reale restano non verificati.
+
+### Added
+- Nuovo crate `crates/gemini-shell` (`no_std`, 15 test host): `LineEditor` con cursore e inserimento in mezzo alla riga, Backspace, Delete, frecce sinistra/destra, Home, End, limite di 69 caratteri; `History` in memoria da 16 voci (salta righe vuote e duplicati consecutivi, scarta la voce più vecchia quando è piena); `SubmittedLine`; `parse_command` che separa nome del comando e argomenti (spazi interni conservati, spazi ai bordi rimossi).
+- Decoder PS/2 (`drivers/keyboard-ps2`): nuovi eventi `Delete`, `Left`, `Right`, `Up`, `Down`, `Home`, `End` dagli scancode estesi `E0 53/4B/4D/48/50/47/4F`; i release estesi restano ignorati. 7 test host.
+- `TextGrid::set_cursor(row, col)` con clamping ai limiti della griglia; test framebuffer portati a 17.
+- Console modificabile (`kernel/src/console_fb.rs`): posizione del prompt memorizzata, `update_input` cancella e riscrive la riga di input e posiziona il cursore al carattere scelto, `end_line`, `print_line`, `clear_screen`. La riga non va a capo (8 celle di prompt + 69 caratteri = 77 su 78 colonne).
+- Terminale kernel (`kernel/src/terminal.rs`) con comandi reali: `help`, `mem` (frame PMM liberi/totali e statistica dell'heap), `ticks`, `uptime`, `version`, `history`, `echo TEXT`, `clear`; comando sconosciuto con messaggio e suggerimento `help`. Ogni riga di output è replicata su COM1 con il prefisso `[terminal]`.
+- `pmm::stats()` nel kernel; `mem` usa anche `heap::stats()` già esistente.
+- Riga di boot `Terminal: line editor ready (max 69 chars, history 16 entries)`; marker `GEMINI-OS:BOOT_OK ... mode=terminal`; cmdline `gemini.mode=terminal` e voce Limine `GEMINI-OS 0.3.0 (x86_64, terminal)`.
+- Test QEMU riscritto: 45 controlli sul log seriale, tastiera PS/2 e terminale. Sequenza reale via monitor QEMU: `geminix`+Backspace+Invio (comando sconosciuto `gemini`); `hlp`+Left+Left+`e`+Invio (Left e inserimento → `help`); `elp`+Home+`h`+End+Invio (Home/End → `help`); `mem`, `echo alpha beta`, `ticks`, `uptime`, `version`; Up/Up/Down/Down e `history`; `clear` e nuovi comandi; 30 righe vuote oltre la griglia e `ticks` finale; `GEMINI_SCREENSHOT` per `screendump`.
+- Screenshot reale della schermata 0.3.0 in `docs/images/terminal-0.3.0.png`.
+- 17 nuovi test host (totale 69: allocatore 8, framebuffer 17, tastiera 7, memoria 16, PIT 3, seriale 3, shell 15).
+
+### Changed
+- Versione del workspace portata a 0.3.0; il main loop del kernel usa `LineEditor` e `terminal::execute`; `InputLine` locale rimosso.
+- `help` e i messaggi del terminale sono l'unica guida ai comandi; il terminale non esegue programmi esterni, non usa disco e non usa rete.
+- Aggiornati CHANGELOG, README IT/EN, roadmap, compatibilità, architettura, build, test, sicurezza, troubleshooting, VirtualBox, note AI/Raspberry Pi e CI.
+
+### Verified
+- `cargo fmt --check`, `cargo clippy -D warnings` (host e kernel), 69 test host superati, build kernel + ISO.
+- Boot QEMU BIOS e UEFI: 45 controlli, tastiera, editing con Left/Home/End, comandi reali, cronologia, `clear` e scrolling; nessun warning.
+- ISO 0.3.0: 4.939.776 byte, SHA256 `8afa919b489bbb705f17b09be53381c149f041b935cb3339d16a182c2ab823cf`; kernel 149.848 byte, entry `0xffffffff80003097`, SHA256 `0faf5a132fbbccc080ded3909d610be2163f0a634a3709deafb73969adf0fbd7`.
+- Avvio headless con `scripts/run-qemu.sh` e cattura screenshot da QEMU.
+
+### Not included
+- VirtualBox non verificato; hardware x86_64 reale non verificato; CI non osservata su GitHub; nessun supporto o immagine ARMv6/Raspberry Pi 1.
+- Nessuno scheduler, userspace/Ring 3, syscall, esecuzione di programmi esterni, filesystem, rete, servizio AI o desktop.
+- Cronologia solo in memoria (persa al riavvio); nessun quoting, pipe, redirezione o variabili; nomi dei comandi sensibili alle maiuscole; layout tastiera solo US; nessuna tastiera USB HID.
+- Frecce destra e Delete sono coperte dai test host (decoder e editor) ma non dal test QEMU; scrolling con testo lungo e modifica di righe mandate a capo non si applicano (la riga è limitata a 69 caratteri e non va a capo).
+- APIC timer/IOAPIC, SMP, NMI e double fault con stack IST configurati ma non esercitati; percorso di panico non forzato in un test automatico.
 
 ## [0.2.0] - 2026-12-25
 

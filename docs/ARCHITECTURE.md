@@ -1,6 +1,6 @@
 # Architettura
 
-Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.2.0. Le sezioni finali descrivono solo i milestone futuri e sono marcate come progetto.
+Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.3.0. Le sezioni finali descrivono solo i milestone futuri e sono marcate come progetto.
 
 ## Principi
 
@@ -15,17 +15,19 @@ Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.2.0. Le
 ```text
 drivers/
   serial-16550/         gemini-serial: driver UART 16550 (no_std, 3 test host)
-  framebuffer/          gemini-framebuffer: framebuffer 32 bpp + TextGrid (no_std, 16 test host)
-  keyboard-ps2/         gemini-keyboard: i8042 + decoder scancode set 1 (no_std, 6 test host)
+  framebuffer/          gemini-framebuffer: framebuffer 32 bpp + TextGrid (no_std, 17 test host)
+  keyboard-ps2/         gemini-keyboard: i8042 + decoder scancode set 1 (no_std, 7 test host)
   pit-8253/             gemini-pit: PIT 8253/8254 (no_std, 3 test host)
 crates/
   gemini-memory/        memory map Limine, PMM bitmap, indici page table (no_std, 16 test host)
   gemini-alloc/         allocatore free-list (no_std, 8 test host)
+  gemini-shell/         line editor, cronologia, parser comandi (no_std, 15 test host)
 arch/x86_64/            linker.ld, isr.S
 kernel/src/
-  main.rs               entry point e sequenza di boot
+  main.rs               entry point, sequenza di boot e loop del terminale
   bootlog.rs            log di boot copiato in una lista statica (32 righe)
-  console_fb.rs         console testuale 78x45 nel framebuffer
+  console_fb.rs         console/terminal 78x45 nel framebuffer con riga modificabile
+  terminal.rs           comandi built-in del terminale
   bootui.rs             schermata di panico
   pmm.rs                PMM bitmap statica da 4 GiB
   paging.rs             page table proprie per heap e MMIO APIC
@@ -41,7 +43,7 @@ tests/boot_qemu.sh      test QEMU BIOS/UEFI con tastiera e scrolling
 docs/                   documentazione e screenshot reali
 ```
 
-## Flusso di avvio 0.2.0
+## Flusso di avvio 0.3.0
 
 ```text
 Firmware (BIOS o UEFI)
@@ -60,8 +62,8 @@ Firmware (BIOS o UEFI)
             ├─ APIC: LINT0 ExtINT pass-through per la PIC
             ├─ PIT 100 Hz (IRQ0), tastiera PS/2 (IRQ1) e coda eventi
             ├─ sti; self-test #BP (int3) e 10 tick PIT
-            ├─ marker GEMINI-OS:BOOT_OK
-            └─ main loop: sti; hlt → eventi tastiera → console → log seriale
+            ├─ log Terminal: line editor ready; marker GEMINI-OS:BOOT_OK mode=terminal
+            └─ main loop: sti; hlt → eventi tastiera → LineEditor → comandi → console/seriale
 ```
 
 ## Memoria
@@ -81,23 +83,26 @@ Firmware (BIOS o UEFI)
 - **Timer** (`kernel/src/timer.rs`, `drivers/pit-8253`): PIT canale 0 in modalità 3, 100 Hz (divisore 11932), contatore `AtomicU64` incrementato su IRQ0; self-test di 10 tick (100 ms nominali) dopo lo `sti`.
 - **Self-test interrupt**: `int3` viene eseguito con un gestore speciale che verifica il ritorno tramite `iretq`; il log riporta `Interrupts: IF=1, #BP (int3) self-test passed, iretq resumed kernel`.
 
-## Input e console
+## Input, terminale e console
 
-- **Tastiera** (`drivers/keyboard-ps2`): inizializza il controller i8042 (IRQ1 smascherato, traduzione scancode set 2 → set 1, scanning abilitato, LED spenti), riceve i byte su IRQ1, decodifica scancode set 1 in `KeyEvent { code, pressed }` (lettere, cifre, simboli, Shift, Caps Lock, Enter, Backspace, tastierino esteso). Layout US.
+- **Tastiera** (`drivers/keyboard-ps2`): inizializza il controller i8042 (IRQ1 smascherato, traduzione scancode set 2 → set 1, scanning abilitato, LED spenti), riceve i byte su IRQ1, decodifica scancode set 1 in `KeyEvent` (lettere, cifre, simboli, Shift, Caps Lock, Enter, Backspace, Delete, Left, Right, Up, Down, Home, End, tastierino esteso). Layout US.
 - **Coda eventi** (`kernel/src/input.rs`): ring buffer statico da 64 eventi riempito dall'IRQ1 e svuotato dal main loop; overflow registrato e ignorato.
-- **Console** (`kernel/src/console_fb.rs` + `TextGrid` in `drivers/framebuffer/src/text.rs`): griglia 78x45, font 8x8 scala 2, 1280x800. Prompt `gemini> `, echo dei caratteri, Backspace, Invio, a capo automatico, scrolling; linea di input limitata a 96 byte; output seriale `[gemini] Console input: "..."`. Header, footer, cursore lime e righe di boot `[ OK ]`/`[INFO]`/`[WARN]`. La console non esegue ancora comandi.
+- **Editor di riga e cronologia** (`crates/gemini-shell`): `LineEditor` tiene la riga (massimo 69 caratteri ASCII stampabili), la posizione del cursore e la cronologia (16 voci, in memoria). Supporta inserimento in mezzo alla riga, Backspace, Delete, frecce sinistra/destra, Home, End; Up/Down scorrono la cronologia e Down dopo l'ultima voce ripristina la bozza. La cronologia salta righe vuote e duplicati consecutivi, scarta la voce più vecchia quando è piena e registra il comando prima di eseguirlo. `parse_command` separa nome e argomenti (testo restante senza spazi ai bordi).
+- **Console** (`kernel/src/console_fb.rs` + `TextGrid` in `drivers/framebuffer/src/text.rs`): griglia 78x45, font 8x8 scala 2, 1280x800. Prompt `gemini> `, riga di input modificabile senza a capo (`update_input` cancella 69 celle dopo il prompt, riscrive il testo e posiziona il cursore), output dei comandi, scrolling; header, footer, cursore lime e righe di boot `[ OK ]`/`[INFO]`/`[WARN]`. Ogni Invio scrive sul seriale `[gemini] Console input: "..."`.
+- **Terminale** (`kernel/src/terminal.rs`): esegue solo comandi built-in del kernel: `help`, `mem` (frame PMM liberi/totali e heap), `ticks`, `uptime`, `version`, `history`, `echo TEXT`, `clear`. Un comando sconosciuto stampa un messaggio con il nome e il suggerimento `help`. Ogni riga di output va alla console e al seriale con il prefisso `[terminal]`. `clear` azzera la griglia, stampa il banner e un nuovo prompt. Nessun programma esterno, nessun disco, nessuna rete.
 
 ## Moduli
 
 | Componente | Ruolo | Test host |
 |---|---|---|
-| `crates/gemini-serial` | UART 16550 COM1 | 3 |
-| `crates/gemini-framebuffer` | framebuffer 32 bpp + `TextGrid` | 16 |
-| `crates/gemini-keyboard` | i8042 + decoder scancode set 1 | 6 |
-| `crates/gemini-pit` | calcolo divisore PIT | 3 |
+| `drivers/serial-16550` (`gemini-serial`) | UART 16550 COM1 | 3 |
+| `drivers/framebuffer` (`gemini-framebuffer`) | framebuffer 32 bpp + `TextGrid` | 17 |
+| `drivers/keyboard-ps2` (`gemini-keyboard`) | i8042 + decoder scancode set 1 | 7 |
+| `drivers/pit-8253` (`gemini-pit`) | calcolo divisore PIT | 3 |
 | `crates/gemini-memory` | memory map, PMM bitmap, indici page table | 16 |
 | `crates/gemini-alloc` | allocatore free-list | 8 |
-| `kernel` | boot, paging, heap, interrupt, timer, input, console | — (testato in QEMU) |
+| `crates/gemini-shell` | line editor, cronologia, parser comandi | 15 |
+| `kernel` | boot, paging, heap, interrupt, timer, input, terminale, console | — (testato in QEMU) |
 
 ## Scelte e limiti attuali
 
@@ -105,6 +110,7 @@ Firmware (BIOS o UEFI)
 - **Tutto in Ring 0**: non esistono processi, syscall o isolamento tra kernel e applicazioni. Il servizio AI sarà un servizio userspace separato solo dal milestone 0.6.
 - **Heap fisso**: 256 KiB, senza crescita. La memoria dei frame liberi oltre i 4 GiB non è indirizzabile dal PMM bitmap attuale.
 - **Tastiera PS/2 soltanto**: nessun driver USB HID, nessun layout diverso da US.
+- **Terminale limitato**: comandi built-in del kernel, nomi sensibili alle maiuscole, nessun quoting/pipe/redirezione, cronologia non persistente, riga di 69 caratteri senza a capo.
 - **Framebuffer 1280x800 in QEMU**: la console si adatta in righe/colonne alla geometria; altri formati sono gestiti dal driver ma non provati in QEMU.
 - **Panico non recuperabile**: il sistema si ferma.
 - **Nessuna rete, filesystem, AI, desktop**: non esistono codice o schermate finte.
@@ -113,8 +119,7 @@ Firmware (BIOS o UEFI)
 
 Le voci seguenti sono **pianificate, non implementate**:
 
-- **0.3 Terminale e input**: terminale interattivo con comandi built-in reali, line editing (frecce, Home/End), cronologia, modo terminale; test host del parser e test QEMU con comandi.
-- **0.4 Filesystem e storage**: driver disco (ATA/AHCI o virtio-blk), filesystem con permessi, test di persistenza.
+- **0.4 Filesystem e storage**: driver disco (ATA PIO o virtio-blk), filesystem con permessi, comandi del terminale per leggere e scrivere file, immagine disco e test di persistenza.
 - **0.5 Networking e servizi**: stack TCP/IP, configurazione di rete, servizi e firewall.
 - **0.6 Assistente AI**: servizio userspace separato dal kernel, provider Ollama e Google Gemini, selettore provider, streaming, cronologia; vedi [AI.md](AI.md).
 - **0.7 Desktop**: interfaccia grafica moderna scura lime/viola con finestre, taskbar, terminale, file manager, impostazioni, monitor di sistema e AI Assistant; variante leggera per hardware limitato.
