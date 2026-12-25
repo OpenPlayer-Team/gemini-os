@@ -1,0 +1,11 @@
+[package]
+name = "gemini-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "GEMINI-OS syscall ABI shared by the kernel and user processes"
+publish = false
+
+[dependencies]

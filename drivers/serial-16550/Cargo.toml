@@ -1,0 +1,13 @@
+[package]
+name = "gemini-serial"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Minimal 16550 UART driver for COM1 on x86_64 (GEMINI-OS)"
+publish = false
+
+[lib]
+name = "gemini_serial"
+path = "src/lib.rs"

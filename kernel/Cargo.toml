@@ -1,0 +1,29 @@
+[package]
+name = "gemini-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "GEMINI-OS bare-metal x86_64 kernel (Limine boot protocol)"
+publish = false
+
+[[bin]]
+name = "gemini-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+gemini-abi = { path = "../crates/gemini-abi" }
+gemini-alloc = { path = "../crates/gemini-alloc" }
+gemini-ata = { path = "../drivers/ata-pio" }
+gemini-e1000 = { path = "../drivers/e1000" }
+gemini-framebuffer = { path = "../drivers/framebuffer" }
+gemini-fs = { path = "../crates/gemini-fs" }
+gemini-keyboard = { path = "../drivers/keyboard-ps2" }
+gemini-memory = { path = "../crates/gemini-memory" }
+gemini-net = { path = "../crates/gemini-net" }
+gemini-pit = { path = "../drivers/pit-8253" }
+gemini-serial = { path = "../drivers/serial-16550" }
+gemini-shell = { path = "../crates/gemini-shell" }

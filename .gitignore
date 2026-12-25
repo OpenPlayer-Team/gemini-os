@@ -1,7 +1,5 @@
 /target/
 /build/
-*.elf
-*.bin
 *.iso
 *.img
 *.log

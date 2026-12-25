@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Lint, test, build ISO, QEMU boot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show pinned Rust toolchain
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Install system tools (QEMU, xorriso, OVMF, Limine host build deps)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl xorriso qemu-system-x86 ovmf
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (host crates)
+        run: cargo clippy --workspace --exclude gemini-kernel --all-targets --locked -- -D warnings
+
+      - name: Clippy (kernel, x86_64-unknown-none)
+        run: cargo clippy -p gemini-kernel --target x86_64-unknown-none --locked -- -D warnings
+
+      - name: Host unit tests
+        run: cargo test --workspace --exclude gemini-kernel --locked
+
+      - name: Build kernel and ISO (with checksum and manifest)
+        run: ./scripts/build-iso.sh
+
+      - name: QEMU boot test (BIOS)
+        run: ./tests/boot_qemu.sh
+
+      - name: QEMU boot test (UEFI)
+        run: ./tests/boot_qemu.sh uefi
+
+      - name: Show artifact manifest
+        run: |
+          cat build/gemini-os-*.manifest.txt
+          cat build/gemini-os-*.iso.sha256
+
+      - name: Upload ISO, checksum, manifest and serial logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-os-0.5.0-x86_64-iso
+          path: |
+            build/gemini-os-*.iso
+            build/gemini-os-*.iso.sha256
+            build/gemini-os-*.manifest.txt
+            build/logs/qemu-boot.log
+            build/logs/qemu-boot-reboot.log
+            build/logs/qemu-boot-uefi.log
+            build/logs/qemu-boot-uefi-reboot.log
+          if-no-files-found: error
+          retention-days: 14

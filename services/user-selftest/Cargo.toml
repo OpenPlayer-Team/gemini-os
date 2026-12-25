@@ -1,0 +1,26 @@
+[package]
+name = "user-selftest"
+version = "0.5.0"
+edition = "2024"
+publish = false
+description = "GEMINI-OS Ring 3 userspace self-test program (loaded as a Limine module)"
+
+[[bin]]
+name = "user-selftest"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+gemini-abi = { path = "../../crates/gemini-abi" }
+
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 1
+panic = "abort"
+strip = false
+
+# Independent workspace: built with small code model for user virtual
+# addresses (see scripts/build-iso.sh); the kernel uses code-model=kernel.
+[workspace]
