@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Automated two-boot QEMU test for GEMINI-OS 0.4.0 (x86_64).
+# Automated two-boot QEMU test for GEMINI-OS 0.5.0 (x86_64).
 #
 # Usage:
 #   tests/boot_qemu.sh              # legacy BIOS boot (SeaBIOS)
 #   tests/boot_qemu.sh uefi         # UEFI boot (OVMF/EDK2, -machine pc)
 #
 # The chosen ISO is booted headless with a blank 1 MiB raw disk attached as
-# ATA primary master and the serial log is captured under build/logs/. Once
-# GEMINI-OS:BOOT_OK appears, the test drives the PS/2 keyboard through the
-# QEMU monitor (sendkey).
+# ATA primary master, an Intel e1000 NIC on QEMU user-mode networking and a
+# host HTTP server for the `fetch` client test. The serial log is captured
+# under build/logs/. Once GEMINI-OS:BOOT_OK appears, the test drives the PS/2
+# keyboard through the QEMU monitor (sendkey). Requires python3 and curl.
 #
 # Boot A (fresh disk):
 #   1. "geminix" + Backspace + Enter      -> Console input "gemini" (unknown command)
@@ -20,10 +21,13 @@
 #   7. filesystem: disk (not formatted), ls, format, format again (refused),
 #      mkdir, write, chmod, permission denied, cat, ls, rmdir, rm, mode change
 #   8. "clear" + disk, ls /, ls docs, cat docs/note.txt, optional screendump
-#   9. 30 empty lines overflow the 45-row grid, then "ticks" still works
+#   9. networking: net, ping 10.0.2.2 3, dns example.com, fetch from a host
+#      HTTP server via 10.0.2.2, host curl -> guest HTTP service on TCP 8080
+#      (hostfwd), firewall block/allow tcp 8080 with curl, netconfig, dhcp
+#  10. 30 empty lines overflow the 45-row grid, then "ticks" still works
 #
 # Boot B (same disk image, new QEMU process): disk, ls, cat, permission denied,
-# directory not empty, write a new file, disk counters again.
+# directory not empty, write a new file, disk counters again, DHCP and ping.
 # Exit status 0 means every check passed.
 set -euo pipefail
 
@@ -64,6 +68,14 @@ if ! command -v "$QEMU_BIN" >/dev/null 2>&1; then
     echo "error: '$QEMU_BIN' not found; install QEMU (see docs/BUILD.md)" >&2
     exit 2
 fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: 'python3' not found; it serves the host HTTP page for the fetch test" >&2
+    exit 2
+fi
+if ! command -v curl >/dev/null 2>&1; then
+    echo "error: 'curl' not found; it tests the in-guest HTTP service on port 8080" >&2
+    exit 2
+fi
 if [ ! -f "$ISO" ]; then
     echo "error: ISO not found at $ISO; run scripts/build-iso.sh first" >&2
     exit 2
@@ -79,7 +91,14 @@ find_first() {
     return 1
 }
 
-QEMU_ARGS=(-cdrom "$ISO" -boot d -display none -vga std -nic none -no-reboot)
+pick_port() {
+    python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+HOSTFWD_PORT="${GEMINI_HOSTFWD_PORT:-$(pick_port)}"
+HTTP_PORT="${GEMINI_HTTP_PORT:-$(pick_port)}"
+
+QEMU_ARGS=(-cdrom "$ISO" -boot d -display none -vga std -no-reboot)
 if [ "$FW" = "uefi" ]; then
     OVMF_CODE="${OVMF_CODE:-$(find_first \
         /usr/share/OVMF/OVMF_CODE_4M.fd \
@@ -107,12 +126,30 @@ else
     QEMU_ARGS=(-m 256M "${QEMU_ARGS[@]}")
 fi
 QEMU_ARGS+=(-drive "file=$DISK,format=raw,if=none,id=gd"
-    -device "ide-hd,drive=gd,bus=ide.0,unit=0")
+    -device "ide-hd,drive=gd,bus=ide.0,unit=0"
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${HOSTFWD_PORT}-:8080"
+    -device "e1000,netdev=n0,romfile=")
 
-mkdir -p "$(dirname "$LOG_A")" "$(dirname "$DISK")"
+mkdir -p "$(dirname "$LOG_A")" "$(dirname "$DISK")" "$ROOT/build/http-root"
 rm -f "$LOG_A" "$LOG_B"
 rm -f "$DISK"
 truncate -s 1048576 "$DISK"
+printf 'GEMINI-OS fetch test payload 0.5.0\n' > "$ROOT/build/http-root/index.html"
+python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$ROOT/build/http-root" >/dev/null 2>&1 &
+HTTP_PID=$!
+HTTP_READY=0
+for _ in $(seq 1 50); do
+    if curl -sf --max-time 1 "http://127.0.0.1:$HTTP_PORT/index.html" >/dev/null 2>&1; then
+        HTTP_READY=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$HTTP_READY" -ne 1 ]; then
+    echo "error: host HTTP server did not start on 127.0.0.1:$HTTP_PORT" >&2
+    kill "$HTTP_PID" 2>/dev/null || true
+    exit 2
+fi
 
 # Start QEMU with a telnet monitor on localhost so the test can inject PS/2
 # keys with `sendkey`. The port is random by default; set QEMU_MONITOR_PORT to
@@ -223,12 +260,26 @@ wait_boot() {
     grep -aq "GEMINI-OS:BOOT_OK" "$LOG" 2>/dev/null
 }
 
+stop_http() {
+    if [ -n "${HTTP_PID:-}" ] && kill -0 "$HTTP_PID" 2>/dev/null; then
+        kill "$HTTP_PID" 2>/dev/null || true
+        wait "$HTTP_PID" 2>/dev/null || true
+    fi
+}
+
 cleanup() {
     if kill -0 "$QEMU_PID" 2>/dev/null; then
         kill "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
     fi
 }
+
+cleanup_all() {
+    cleanup
+    stop_http
+}
+
+trap cleanup_all EXIT
 
 boot_a_ok=0
 boot_b_ok=0
@@ -242,11 +293,19 @@ fs_ok=0
 perm_ok=0
 scroll_ok=0
 persist_ok=0
+net_ok=0
+firewall_ok=0
+dhcp_static_ok=0
+net_b_ok=0
+service_ok=0
+blocked_ok=0
+allowed_ok=0
+restored_ok=0
 
 LOG="$LOG_A"
 echo "==> Boot A: $ISO in QEMU [${FW}] with fresh disk $DISK (timeout ${TIMEOUT}s, log: $LOG)"
 start_qemu
-trap cleanup EXIT
+trap cleanup_all EXIT
 
 if wait_boot; then
     boot_a_ok=1
@@ -367,7 +426,66 @@ if wait_boot; then
     run_cmd "disk"
     wait_log '[terminal] GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free' || fs_ok=0
 
-    # 8. clear + disk listing for a readable screenshot.
+    # 7b. Networking: status, ping, DNS, HTTP fetch, in-guest HTTP service,
+    # firewall rules, static configuration and DHCP again.
+    run_cmd "net"
+    if wait_log '[terminal] NIC: Intel e1000 82540EM, MAC 52:54:00:12:34:56, link up'; then
+        net_ok=1
+    fi
+    wait_log '[terminal] IPv4: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (DHCP, lease 86400 s)' || net_ok=0
+    wait_log '[terminal] Service: HTTP on TCP 8080 (0 requests served)' || net_ok=0
+    run_cmd "ping 10.0.2.2 3"
+    wait_log '[terminal] PING 10.0.2.2 (10.0.2.2): 24 data bytes, id 0x4745' || net_ok=0
+    wait_log '[terminal] 24 bytes from 10.0.2.2: icmp_seq=1 ' || net_ok=0
+    wait_log '[terminal] 24 bytes from 10.0.2.2: icmp_seq=3 ' || net_ok=0
+    wait_log '[terminal] 3 packets transmitted, 3 received, 0% packet loss' || net_ok=0
+    run_cmd "dns example.com"
+    wait_log '[terminal] DNS example.com -> ' || net_ok=0
+    wait_log ', via 10.0.2.3)' || net_ok=0
+    run_cmd "fetch 10.0.2.2 $HTTP_PORT /index.html"
+    wait_log '[terminal] HTTP/1.0 200 OK (' || net_ok=0
+    wait_log '[terminal] GEMINI-OS fetch test payload 0.5.0' || net_ok=0
+
+    # Host to guest service on TCP 8080 through the QEMU hostfwd rule.
+    SERVICE_BODY="$(curl -sS --max-time 8 "http://127.0.0.1:$HOSTFWD_PORT/" || true)"
+    case "$SERVICE_BODY" in
+        *"GEMINI-OS ${VERSION} net service"*"ip=10.0.2.15/24 gateway=10.0.2.2 dns=10.0.2.3"*)
+            service_ok=1 ;;
+    esac
+    run_cmd "fw block tcp 8080"
+    if wait_log '[terminal] Firewall: block tcp port 8080 added'; then
+        firewall_ok=1
+    fi
+    if curl -sS --max-time 3 "http://127.0.0.1:$HOSTFWD_PORT/" >/dev/null 2>&1; then
+        blocked_ok=0
+    else
+        blocked_ok=1
+    fi
+    run_cmd "fw allow tcp 8080"
+    wait_log '[terminal] Firewall: allow tcp port 8080 added' || firewall_ok=0
+    ALLOW_BODY="$(curl -sS --max-time 8 "http://127.0.0.1:$HOSTFWD_PORT/" || true)"
+    case "$ALLOW_BODY" in
+        *"GEMINI-OS ${VERSION} net service"*) allowed_ok=1 ;;
+    esac
+    run_cmd "fw"
+    wait_log '[terminal] Firewall: default allow, 1 rules, allowed ' || firewall_ok=0
+    wait_log '[terminal]   allow tcp 8080' || firewall_ok=0
+    run_cmd "netconfig 10.0.2.16 255.255.255.0 10.0.2.2 10.0.2.3"
+    if wait_log '[terminal] Network configured: 10.0.2.16/24 gateway 10.0.2.2 dns 10.0.2.3 (static)'; then
+        dhcp_static_ok=1
+    fi
+    run_cmd "net"
+    wait_log '[terminal] IPv4: 10.0.2.16/24 gateway 10.0.2.2 dns 10.0.2.3 (static, lease 0 s)' || dhcp_static_ok=0
+    run_cmd "dhcp"
+    wait_log '[terminal] DHCP: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s' || dhcp_static_ok=0
+    run_cmd "net"
+    wait_log_count '[terminal] IPv4: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (DHCP, lease 86400 s)' 2 || dhcp_static_ok=0
+    RESTORED_BODY="$(curl -sS --max-time 8 "http://127.0.0.1:$HOSTFWD_PORT/" || true)"
+    case "$RESTORED_BODY" in
+        *"GEMINI-OS ${VERSION} net service"*) restored_ok=1 ;;
+    esac
+
+    # 8. clear + disk and network status for a readable screenshot.
     run_cmd "clear"
     wait_log_count '[terminal] Screen cleared.' 2 || clear_ok=0
     run_cmd "disk"
@@ -378,6 +496,10 @@ if wait_boot; then
     wait_log_count '[terminal] ls docs: 1 entries' 2 || fs_ok=0
     run_cmd "cat docs/note.txt"
     wait_log_count '[terminal] hello gemini os' 2 || perm_ok=0
+    run_cmd "net"
+    wait_log_count '[terminal] Protocols: ICMP rx ' 2 || net_ok=0
+    run_cmd "ping 10.0.2.2 1"
+    wait_log_count '[terminal] 1 packets transmitted, 1 received, 0% packet loss' 1 || net_ok=0
     sleep 0.3
     if [ -n "${GEMINI_SCREENSHOT:-}" ]; then
         case "$GEMINI_SCREENSHOT" in
@@ -402,13 +524,12 @@ if wait_boot; then
 fi
 
 cleanup
-trap - EXIT
 
 # Boot B: same disk image, new QEMU process. No format: state must persist.
 LOG="$LOG_B"
 echo "==> Boot B: same disk after restart (log: $LOG)"
 start_qemu
-trap cleanup EXIT
+trap cleanup_all EXIT
 
 if wait_boot; then
     boot_b_ok=1
@@ -439,9 +560,17 @@ if wait_boot; then
     wait_log '[terminal] persisted after reboot' || persist_ok=0
     run_cmd "disk"
     wait_log '[terminal] GemFS v1: 2048 blocks (1024 KiB), 2025/2030 blocks free, 59/64 inodes free' || persist_ok=0
+
+    # Networking after restart: DHCP again and ping the gateway.
+    run_cmd "net"
+    if wait_log '[terminal] IPv4: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (DHCP, lease 86400 s)'; then
+        net_b_ok=1
+    fi
+    run_cmd "ping 10.0.2.2 1"
+    wait_log '[terminal] 1 packets transmitted, 1 received, 0% packet loss' || net_b_ok=0
 fi
 
-cleanup
+cleanup_all
 trap - EXIT
 
 failures=0
@@ -472,6 +601,16 @@ check_has_not() {
         failures=$((failures + 1))
     else
         echo "  PASS  absent:   $1"
+    fi
+}
+check_cond() {
+    local label="$1" status="$2"
+    checks=$((checks + 1))
+    if [ "$status" -eq 1 ]; then
+        echo "  PASS  $label"
+    else
+        echo "  FAIL  $label"
+        failures=$((failures + 1))
     fi
 }
 
@@ -564,6 +703,40 @@ check_has_in "$LOG_B" "[terminal] rmdir: docs: directory not empty"
 check_has_in "$LOG_B" "[terminal] Wrote 22 bytes to reboot.txt"
 check_has_in "$LOG_B" "[terminal] persisted after reboot"
 check_has_in "$LOG_B" "[terminal] GemFS v1: 2048 blocks (1024 KiB), 2025/2030 blocks free, 59/64 inodes free"
+check_has_in "$LOG_A" "Net: Intel e1000 82540EM, MAC 52:54:00:12:34:56, link up"
+check_has_in "$LOG_A" "Net: DHCP 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s"
+check_has_in "$LOG_A" "[net] HTTP service: "
+check_has_in "$LOG_A" "[terminal] Network: net, netconfig IP MASK GATEWAY DNS, dhcp, ping HOST [COUNT], dns NAME,"
+check_has_in "$LOG_A" "[terminal] Network: fetch HOST PORT PATH, fw [block|allow|remove] tcp|udp PORT."
+check_has_in "$LOG_A" "[terminal] NIC: Intel e1000 82540EM, MAC 52:54:00:12:34:56, link up"
+check_has_in "$LOG_A" "[terminal] IPv4: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (DHCP, lease 86400 s)"
+check_has_in "$LOG_A" "[terminal] PING 10.0.2.2 (10.0.2.2): 24 data bytes, id 0x4745"
+check_has_in "$LOG_A" "[terminal] 24 bytes from 10.0.2.2: icmp_seq=1 "
+check_has_in "$LOG_A" "[terminal] 24 bytes from 10.0.2.2: icmp_seq=3 "
+check_has_in "$LOG_A" "[terminal] 3 packets transmitted, 3 received, 0% packet loss"
+check_has_in "$LOG_A" "[terminal] DNS example.com -> "
+check_has_in "$LOG_A" "(A, TTL "
+check_has_in "$LOG_A" ", via 10.0.2.3)"
+check_has_in "$LOG_A" "[terminal] HTTP/1.0 200 OK ("
+check_has_in "$LOG_A" "[terminal] GEMINI-OS fetch test payload 0.5.0"
+check_has_in "$LOG_A" "[terminal] Firewall: block tcp port 8080 added"
+check_has_in "$LOG_A" "[terminal] Firewall: allow tcp port 8080 added"
+check_has_in "$LOG_A" "[terminal] Firewall: default allow, 1 rules, allowed "
+check_has_in "$LOG_A" "[terminal]   allow tcp 8080"
+check_has_in "$LOG_A" "[terminal] Network configured: 10.0.2.16/24 gateway 10.0.2.2 dns 10.0.2.3 (static)"
+check_has_in "$LOG_A" "[terminal] IPv4: 10.0.2.16/24 gateway 10.0.2.2 dns 10.0.2.3 (static, lease 0 s)"
+check_has_in "$LOG_A" "[terminal] DHCP: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s"
+check_has_in "$LOG_A" "[terminal] Service: HTTP on TCP 8080 (0 requests served)"
+check_has_in "$LOG_A" "[terminal] Traffic: RX "
+check_has_in "$LOG_B" "Net: Intel e1000 82540EM, MAC 52:54:00:12:34:56, link up"
+check_has_in "$LOG_B" "Net: DHCP 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3, lease 86400 s"
+check_has_in "$LOG_B" "[terminal] IPv4: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (DHCP, lease 86400 s)"
+check_has_in "$LOG_B" "[terminal] 1 packets transmitted, 1 received, 0% packet loss"
+check_cond "host curl -> guest TCP 8080 returns service body" "$service_ok"
+check_cond "firewall block tcp 8080 rejects host curl" "$blocked_ok"
+check_cond "firewall allow tcp 8080 accepts host curl" "$allowed_ok"
+check_cond "host curl works after dhcp restores the lease" "$restored_ok"
+check_has_not "dns: example.com"
 check_has_not "GEMINI-OS:PANIC"
 check_has_not "GEMINI-OS:BOOT_FAIL"
 check_has_not "WARN:"
@@ -599,6 +772,18 @@ fi
 if [ "$persist_ok" -ne 1 ]; then
     echo "  FAIL  persistence after restart not observed within ${KEY_TIMEOUT}s"
 fi
+if [ "$net_ok" -ne 1 ]; then
+    echo "  FAIL  network commands not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$firewall_ok" -ne 1 ]; then
+    echo "  FAIL  firewall commands not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$dhcp_static_ok" -ne 1 ]; then
+    echo "  FAIL  static config / DHCP renewal not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$net_b_ok" -ne 1 ]; then
+    echo "  FAIL  networking after restart not observed within ${KEY_TIMEOUT}s"
+fi
 
 echo
 echo "===== serial log A ($LOG_A) ====="
@@ -619,8 +804,10 @@ if [ "$failures" -ne 0 ] || [ "$boot_a_ok" -ne 1 ] || [ "$boot_b_ok" -ne 1 ] \
     || [ "$keyboard_ok" -ne 1 ] || [ "$edit_ok" -ne 1 ] || [ "$nav_ok" -ne 1 ] \
     || [ "$commands_ok" -ne 1 ] || [ "$history_ok" -ne 1 ] || [ "$clear_ok" -ne 1 ] \
     || [ "$fs_ok" -ne 1 ] || [ "$perm_ok" -ne 1 ] || [ "$scroll_ok" -ne 1 ] \
-    || [ "$persist_ok" -ne 1 ]; then
-    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_a_ok=$boot_a_ok, boot_b_ok=$boot_b_ok, keyboard_ok=$keyboard_ok, edit_ok=$edit_ok, nav_ok=$nav_ok, commands_ok=$commands_ok, history_ok=$history_ok, clear_ok=$clear_ok, fs_ok=$fs_ok, perm_ok=$perm_ok, scroll_ok=$scroll_ok, persist_ok=$persist_ok)"
+    || [ "$persist_ok" -ne 1 ] || [ "$net_ok" -ne 1 ] || [ "$firewall_ok" -ne 1 ] \
+    || [ "$dhcp_static_ok" -ne 1 ] || [ "$net_b_ok" -ne 1 ] || [ "$service_ok" -ne 1 ] \
+    || [ "$blocked_ok" -ne 1 ] || [ "$allowed_ok" -ne 1 ] || [ "$restored_ok" -ne 1 ]; then
+    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_a_ok=$boot_a_ok, boot_b_ok=$boot_b_ok, keyboard_ok=$keyboard_ok, edit_ok=$edit_ok, nav_ok=$nav_ok, commands_ok=$commands_ok, history_ok=$history_ok, clear_ok=$clear_ok, fs_ok=$fs_ok, perm_ok=$perm_ok, scroll_ok=$scroll_ok, persist_ok=$persist_ok, net_ok=$net_ok, firewall_ok=$firewall_ok, dhcp_static_ok=$dhcp_static_ok, net_b_ok=$net_b_ok, service_ok=$service_ok, blocked_ok=$blocked_ok, allowed_ok=$allowed_ok, restored_ok=$restored_ok)"
     exit 1
 fi
-echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal + filesystem + persistence)"
+echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal + filesystem + networking + persistence)"
