@@ -284,14 +284,14 @@ fn report_memmap() {
 fn report_allocator() {
     let response = unsafe { ptr::read_volatile(ptr::addr_of!(MEMMAP_REQUEST.response)) };
     if response.is_null() {
-        serial_write("Physical frame allocator: memory map unavailable\\n");
+        serial_write("Physical frame allocator: memory map unavailable\n");
         return;
     }
 
     let count = unsafe { ptr::read_volatile(ptr::addr_of!((*response).entry_count)) };
     let entries = unsafe { ptr::read_volatile(ptr::addr_of!((*response).entries)) };
     if entries.is_null() || count == 0 || count > 4096 {
-        serial_write("Physical frame allocator: invalid memory map\\n");
+        serial_write("Physical frame allocator: invalid memory map\n");
         return;
     }
 
@@ -311,7 +311,7 @@ fn report_allocator() {
     if found == 0 {
         serial_write("none");
     }
-    serial_write("\\n");
+    serial_write("\n");
 }
 
 fn report_framebuffer() {
