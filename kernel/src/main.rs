@@ -417,13 +417,18 @@ pub extern "C" fn _start() -> ! {
     ));
 
     // Limine exposes both operating modes. Press T in the desktop to return.
-    if limine::cmdline().unwrap_or("").contains("gemini.mode=desktop") {
+    if limine::cmdline()
+        .unwrap_or("")
+        .contains("gemini.mode=desktop")
+    {
         if let Some(fb) = framebuffer() {
             console::println_fmt(format_args!("GEMINI-OS:DESKTOP_START version={VERSION}"));
             desktop::run(fb);
             console::println_fmt(format_args!("GEMINI-OS:DESKTOP_EXIT target=terminal"));
         } else {
-            console::println_fmt(format_args!("GEMINI-OS:DESKTOP_UNAVAILABLE reason=no_framebuffer"));
+            console::println_fmt(format_args!(
+                "GEMINI-OS:DESKTOP_UNAVAILABLE reason=no_framebuffer"
+            ));
         }
     }
 
