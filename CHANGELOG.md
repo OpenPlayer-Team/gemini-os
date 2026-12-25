@@ -5,13 +5,51 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 ## [Unreleased]
 
 ### Planned
-- 0.4: filesystem e storage
 - 0.5: networking e servizi
 - 0.6: servizio AI userspace per Ollama e Google Gemini
 - 0.7: desktop grafico
 - 0.8: port ARMv6 Raspberry Pi 1
 - 0.9: installer e immagini distribuite
 - 1.0: release stabile solo dopo tutti i test previsti
+
+## [0.4.0] - 2026-12-25
+
+Quarto milestone: storage e filesystem. Driver ATA PIO per il disco primary master in QEMU, filesystem originale GemFS v1 con permessi, comandi del terminale per gestire file e directory, immagine disco con checksum e manifest, test QEMU a due avvii con persistenza dopo il riavvio. Verificato in QEMU BIOS e UEFI; VirtualBox e hardware reale restano non verificati (nessuno dei due è stato provato).
+
+### Added
+- Nuovo crate `drivers/ata-pio` (`gemini-ata`, `no_std`, 6 test host): driver ATA PIO sul bus primario (porte `0x1F0`-`0x1F7`, alternate status `0x3F6`), LBA28, un settore da 512 byte per comando, `IDENTIFY` con parsing di modello, settori e supporto LBA, `READ SECTORS` (`0x20`), `WRITE SECTORS` (`0x30`), `FLUSH CACHE` (`0xE7`), polling con limite, IRQ14 disabilitato, drive primary master. Test spostati in `drivers/ata-pio/src/tests.rs` per evitare item dopo il modulo di test.
+- Nuovo crate `crates/gemini-fs` (`gemini-fs`, `no_std`, 17 test host su un disco in memoria): filesystem originale **GemFS v1** su blocchi da 512 byte, senza allocazioni e senza cache. Superblocco al blocco 0 (magic `GEMIFS01`, versione 1, geometria); tabella inode ai blocchi 1..16 (64 inode da 128 byte, 4 per blocco); bitmap dei blocchi dati al blocco 17; dati dal blocco 18. Inode 0 = root (directory, `0755`). Ogni inode ha 8 puntatori diretti: file fino a 4096 byte, directory fino a 128 voci. Voci directory da 32 byte (inode, lunghezza, nome fino a 29 caratteri `A-Z a-z 0-9 . _ -`); profondità massima dei path 4; tombstone riusati per primi; capacita massima 4096 blocchi (2 MiB), minimo 34 blocchi.
+- Permessi in stile Unix (9 bit, `chmod` in ottale): il solo utente è root (uid 0), quindi vengono applicati i bit del proprietario: lettura `0400`, scrittura `0200`, esecuzione/attraversamento `0100`; file nuovi `0644`, directory nuove `0755`. Errori tipizzati `FsError` con messaggi leggibili (per esempio `filesystem not formatted`, `permission denied`, `directory not empty`, `file too large (max 4096 bytes)`).
+- API `GemFs`: `BlockDevice` trait (`block_count`, `read_block`, `write_block`, `flush`), `format`, `info`, `stats`, `stat`, `list`, `read_file`, `write_file`, `make_dir`, `remove_file`, `remove_dir`, `chmod`; `format_mode` per le stringhe tipo `-rw-r--r--`; controlli di coerenza su superblock, inode, puntatori di blocco e voci directory; rollback dei blocchi allocati se una scrittura fallisce.
+- Kernel 0.4: `kernel/src/disk.rs` (stato statico del disco, `init()`, `available()`, `summary()`, `KernelDisk` come `BlockDevice` con interrupt disabilitati durante il PIO) e `kernel/src/fs.rs` (`fs::with` sull'istanza globale GemFS). Riga di boot `Disk: ATA PIO primary master, QEMU HARDDISK, 2048 sectors (1024 KiB)` (o `[INFO]` se il disco manca).
+- Nuovi comandi del terminale: `disk`, `format [force]`, `ls [DIR]`, `cat FILE`, `write FILE TEXT`, `mkdir DIR`, `rm FILE`, `rmdir DIR`, `chmod MODE PATH`; `help` ora ha tre righe (prima riga invariata). `format` rifiuta un disco già formattato senza `force`. Output di `ls` con tipo, permessi, dimensione e nome (`drwxr-xr-x    32 docs/`, `-rw-------    11 locked.txt`).
+- Script `scripts/make-disk.sh`: crea l'immagine raw `build/gemini-disk-0.4.0.img` da 1 MiB (2048 settori, vuota), il file `.sha256` e il manifest `build/gemini-disk-0.4.0.manifest.txt`; `--force` la ricrea. `scripts/run-qemu.sh` allega il disco come primary master e crea l'immagine se manca.
+- Test QEMU 0.4 riscritto per due avvii con lo stesso disco (immagine di test da 1 MiB ricreata a ogni esecuzione): boot A (sequenza tastiera/terminale 0.3 invariata, poi `disk`, `ls`, `format`, secondo `format` rifiutato, `mkdir`, `write`, `chmod`, permesso negato, `cat`, `ls`, `rmdir`, `rm`, cambio permessi, `disk`, `clear`, screenshot, 30 righe vuote e `ticks`); boot B (nuovo processo QEMU sullo stesso disco: `disk`, `ls /`, `ls docs`, `cat`, permesso negato persistente, directory non vuota, scrittura di `reboot.txt`, contatori aggiornati). Log separati `build/logs/qemu-boot.log`/`qemu-boot-reboot.log` e `qemu-boot-uefi.log`/`qemu-boot-uefi-reboot.log`; 92 controlli + tastiera + terminale + filesystem + persistenza.
+- Test UEFI spostato su `-machine pc` (OVMF con pflash), come il BIOS; il disco IDE convive con il CD-ROM.
+- Screenshot reale della schermata 0.4.0 in `docs/images/terminal-0.4.0.png` (1280x800, 13.278 byte).
+- 23 nuovi test host (totale 92: allocatore 8, ATA 6, framebuffer 17, GemFS 17, tastiera 7, memoria 16, PIT 3, seriale 3, shell 15).
+
+### Changed
+- Versione del workspace portata a 0.4.0; voce Limine `GEMINI-OS 0.4.0 (x86_64, terminal)`; footer della console `Milestone 0.4 | terminal | GemFS v1 | ATA PIO | PIT 100 Hz | PS/2 IRQ1`. Il terminale ora esegue comandi built-in che leggono e scrivono davvero il disco; non avvia ancora programmi esterni.
+- Output di `disk` compatto per stare in una riga della console 78x45 (`GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free`); `help` divide i comandi filesystem su due righe.
+- Aggiornati CHANGELOG, README IT/EN, roadmap, compatibilità, architettura, build, test, sicurezza, troubleshooting, VirtualBox, note AI/Raspberry Pi e CI (artefatto `gemini-os-0.4.0-x86_64-iso`, log di entrambi gli avvii).
+
+### Verified
+- `cargo fmt --check`, `cargo clippy -D warnings` (host e kernel), 92 test host superati, build kernel + ISO.
+- Boot QEMU BIOS: `RESULT: QEMU boot test PASSED [bios] (0.4.0, x86_64, 92 checks + keyboard + terminal + filesystem + persistence)`; boot QEMU UEFI: `RESULT: QEMU boot test PASSED [uefi] (0.4.0, x86_64, 92 checks + keyboard + terminal + filesystem + persistence)`; nessun warning.
+- ISO 0.4.0: 4.970.496 byte, SHA256 `175db8d4d8448dfe67a0857dff99033c1dec338545f3ba932ba906b0b1898f62`; kernel 180.920 byte, entry `0xffffffff8000442e`, SHA256 `033e6e6e6541780f4ce66745341c296aa64fe5109f0355fa545053da52726419`.
+- Immagine disco vuota: 1.048.576 byte, SHA256 `30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58`; `scripts/make-disk.sh` crea anche `.sha256` e manifest.
+- Persistenza verificata a livello di block device: il boot B, in un nuovo processo QEMU, legge gli stessi file, directory, permessi e contatori scritti dal boot A; `write` dopo il riavvio funziona e i contatori si aggiornano.
+- Avvio headless con `scripts/run-qemu.sh` (timeout 8) fino a `BOOT_OK`; nessun display disponibile per la finestra grafica.
+
+### Not included
+- VirtualBox non verificato; hardware x86_64 reale non verificato; CI non osservata su GitHub; nessun supporto o immagine ARMv6/Raspberry Pi 1.
+- Nessuno scheduler, userspace/Ring 3, syscall, esecuzione di programmi esterni, rete, servizio AI o desktop.
+- GemFS non ha journal, cache, fsck, link simbolici o hard link, mount multipli, utenti diversi da root, ACL: i permessi coprono solo i bit del proprietario. Il campo `links` esiste nell'inode ma non viene applicato.
+- Limiti GemFS: file fino a 4096 byte (8 blocchi diretti), 64 inode, 128 voci per directory, path fino a 4 componenti, nomi fino a 29 caratteri, massimo 4096 blocchi (2 MiB) anche su dischi più grandi. `cat` stampa testo UTF-8; un file binario viene segnalato come `binary data`; righe oltre 160 caratteri vengono troncate nell'output del terminale.
+- Comandi non coperti dal test QEMU: `format force`, `mkdir` su path profondi, `rmdir` con successo su directory non vuota (solo il rifiuto), `rm` di una directory (solo `rmdir` di un file), `chmod` con modo non valido, `ls` su directory vuota, errori `name too long`/`invalid name`/`path too deep`/`no space`; sono coperti dai test host di GemFS dove applicabile.
+- ATA: un solo disco primary master, LBA28, polling, nessun DMA, nessun IRQ14, nessun ATAPI/CD-ROM, nessun LBA48. Hard disk reale e controller diversi da IDE PIIX di QEMU non provati.
+- `..` e `.` non hanno significato speciale: sono nomi di file ordinari validi. Non esistono link simbolici né mount point, quindi i path restano sempre sotto la root.
 
 ## [0.3.0] - 2026-12-25
 

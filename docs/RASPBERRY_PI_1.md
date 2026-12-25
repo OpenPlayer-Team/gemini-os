@@ -1,6 +1,6 @@
 # Raspberry Pi 1 (ARMv6): analisi e progetto
 
-> **Stato: NON IMPLEMENTATO / NON SUPPORTATO in 0.3.0.** Non esiste codice ARMv6, non esiste un target ARM nel workspace e **non è stata prodotta alcuna immagine microSD**. Questo documento raccoglie i fatti hardware/firmware e il piano per il milestone 0.8. Nessuna compatibilità con Raspberry Pi 1 è dichiarata finché il kernel ARMv6 non sarà compilato e testato su hardware reale o emulazione adeguata.
+> **Stato: NON IMPLEMENTATO / NON SUPPORTATO in 0.4.0.** Non esiste codice ARMv6, non esiste un target ARM nel workspace e **non è stata prodotta alcuna immagine microSD**. Questo documento raccoglie i fatti hardware/firmware e il piano per il milestone 0.8. Nessuna compatibilità con Raspberry Pi 1 è dichiarata finché il kernel ARMv6 non sarà compilato e testato su hardware reale o emulazione adeguata.
 
 ## Hardware di riferimento
 
@@ -37,9 +37,9 @@ Per un kernel Rust bare-metal il firmware carica un'immagine binaria piatta: da 
 
 ## Piano per il milestone 0.8
 
-1. Ambiente: cross-toolchain ARM (`arm-none-eabi-gcc`/binutils o LLVM `lld`), target Rust custom + `build-std` notturno o `rustup target add armv6-unknown-linux-gnueabihf` come base da verificare (in 0.3.0 **non** è stato aggiunto nulla di tutto ciò).
+1. Ambiente: cross-toolchain ARM (`arm-none-eabi-gcc`/binutils o LLVM `lld`), target Rust custom + `build-std` notturno o `rustup target add armv6-unknown-linux-gnueabihf` come base da verificare (in 0.4.0 **non** è stato aggiunto nulla di tutto ciò).
 2. `arch/armv6/`: entry assembly, link a `0x8000`, sezioni, stack, tabella eccezioni ARMv6, UART PL011, System Timer, mailbox VideoCore per framebuffer 32 bpp, driver EMMC per SD.
-3. Kernel riusabile: crate `gemini-memory` e `gemini-framebuffer` sono già `no_std` e indipendenti dall'architettura; i driver seriale (port I/O x86) e boot UI vanno separati per architettura.
+3. Kernel riusabile: crate `gemini-memory`, `gemini-framebuffer` e `gemini-fs` (tramite il trait `BlockDevice`) sono già `no_std` e indipendenti dall'architettura; il driver disco `gemini-ata` usa port I/O x86 e andrà sostituito con un driver EMMC/SD ARMv6; i driver seriale (port I/O x86) e boot UI vanno separati per architettura.
 4. Immagine: `gemini-os-<ver>-armv6-pi1.img` con partizione FAT32 contenente firmware ufficiale + `config.txt` + `kernel.img`, checksum SHA256 e manifest; nessun binario x86_64 nell'immagine ARM (verifica automatica con `readelf`/`file`).
 5. Test: build riproducibile in CI; test di emulazione con QEMU ARM per i target effettivamente supportati (attenzione: le macchine QEMU `raspi0`/`raspi1ap` non emulano il firmware GPU/VideoCore completo, quindi il boot via `bootcode.bin`/`start.elf` non è riproducibile fedelmente in QEMU); test su Raspberry Pi 1 reale (Model B/B+) con log UART e screenshot. Solo dopo la prova reale la matrice potrà dichiarare "Raspberry Pi 1 supportato".
 6. Documentare chiaramente cosa è verificato su hardware e cosa solo in emulazione.

@@ -1,6 +1,6 @@
 # Assistente AI (Ollama e Google Gemini)
 
-> **Stato: PROGETTAZIONE, NON IMPLEMENTATO in 0.3.0.** Il servizio `services/ai-service/` non esiste ancora e sarà introdotto nel milestone 0.6. Questo documento fissa requisiti, interfacce previste e politiche di sicurezza. In 0.3.0 il kernel non ha rete, non ha userspace e non contiene alcun client AI, alcuna API key e alcuna cronologia.
+> **Stato: PROGETTAZIONE, NON IMPLEMENTATO in 0.4.0.** Il servizio `services/ai-service/` non esiste ancora e sarà introdotto nel milestone 0.6. Questo documento fissa requisiti, interfacce previste e politiche di sicurezza. In 0.4.0 il kernel non ha rete, non ha userspace e non contiene alcun client AI, alcuna API key e alcuna cronologia. La 0.4 aggiunge un filesystem locale minimale (GemFS, file fino a 4096 byte) che in futuro potrà ospitare configurazione e cronologia, ma senza cifratura e con soli permessi del proprietario: non è adatto a segreti.
 
 ## Architettura prevista
 
@@ -9,7 +9,7 @@
   - Ollama: HTTP semplice verso endpoint configurabile (default `http://localhost:11434`, esempio LAN `http://192.168.1.100:11434`), API nativa Ollama.
   - Google Gemini: HTTPS verso l'endpoint ufficiale `https://generativelanguage.googleapis.com`, con verifica TLS obbligatoria.
 - **Interfaccia utente**: l'app AI Assistant del desktop (0.7) e la modalità terminale (0.3) parlano con il servizio tramite IPC; il selettore provider e le impostazioni sono nel servizio.
-- **Persistenza**: cronologia conversazioni e configurazione in file dell'utente; i segreti non stanno nella configurazione in chiaro.
+- **Persistenza**: cronologia conversazioni e configurazione in file dell'utente (in futuro sul filesystem di GEMINI-OS, oggi GemFS v1); i segreti non stanno nella configurazione in chiaro.
 
 ## Provider e API
 
