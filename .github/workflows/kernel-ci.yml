@@ -1,0 +1,45 @@
+name: GEMINI-OS kernel CI
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    name: Format and build x86_64 kernel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check kernel
+        run: cargo check --target x86_64-unknown-none
+
+      - name: Build kernel
+        run: cargo build --release --target x86_64-unknown-none
+
+      - name: Verify ELF artifact
+        run: |
+          file target/x86_64-unknown-none/release/gemini-os-kernel
+          readelf -h target/x86_64-unknown-none/release/gemini-os-kernel
+
+      - name: Upload kernel ELF
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-os-kernel-x86_64
+          path: target/x86_64-unknown-none/release/gemini-os-kernel
+          if-no-files-found: error
