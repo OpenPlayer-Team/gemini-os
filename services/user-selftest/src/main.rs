@@ -6,9 +6,10 @@
 //!   exit with code 42.
 //! - mode 1: deliberately read a kernel address; the kernel must kill only
 //!   this process (no kernel panic).
-//! - mode 2 (IPC service, started by the supervisor): blocks on handle 1,
-//!   expects `ping`, replies `pong`, checks an `ipc_wait` timeout and exits
-//!   with code 43.
+//! - mode 2 (IPC + socket service, started by the supervisor): blocks on
+//!   handle 1, expects `ping`, replies `pong`, checks an `ipc_wait` timeout,
+//!   then uses the socket syscalls (CAP_NET) to fetch `/index.html` from
+//!   `10.0.2.2:39001` over TCP and exits with code 44.
 
 #![no_std]
 #![no_main]
@@ -72,7 +73,67 @@ pub extern "C" fn user_main(mode: u64) -> i64 {
             return 94;
         }
         write_line(b"ipc-selftest: wait timeout ok\n");
-        return 43;
+
+        // Network self-test through the socket syscalls (CAP_NET).
+        let fd = gemini_abi::net_socket();
+        if fd != 1 {
+            write_line(b"net-selftest: socket failed\n");
+            return 90;
+        }
+        let mut ip = [0u8; 4];
+        let name = b"10.0.2.2";
+        let resolved =
+            unsafe { gemini_abi::net_resolve(name.as_ptr(), name.len() as u64, ip.as_mut_ptr()) };
+        if resolved != 0 || ip != [10, 0, 2, 2] {
+            write_line(b"net-selftest: resolve failed\n");
+            return 89;
+        }
+        let host_ip = u32::from_be_bytes(ip);
+        let connected = gemini_abi::net_connect(1, host_ip, 39001, 3000);
+        if connected != 0 {
+            write_line(b"net-selftest: connect failed\n");
+            return 88;
+        }
+        let request = b"GET /index.html HTTP/1.0\r\nHost: 10.0.2.2\r\nConnection: close\r\n\r\n";
+        let sent = unsafe { gemini_abi::net_send(1, request.as_ptr(), request.len() as u64) };
+        if sent != request.len() as i64 {
+            write_line(b"net-selftest: send failed\n");
+            return 87;
+        }
+        let mut response = [0u8; 512];
+        let mut total = 0usize;
+        loop {
+            if total >= response.len() {
+                break;
+            }
+            let received = unsafe {
+                gemini_abi::net_recv(
+                    1,
+                    response.as_mut_ptr().add(total),
+                    (response.len() - total) as u64,
+                    3000,
+                )
+            };
+            if received < 0 {
+                write_line(b"net-selftest: recv failed\n");
+                return 86;
+            }
+            if received == 0 {
+                break;
+            }
+            total += received as usize;
+        }
+        gemini_abi::net_close(1);
+        let body = &response[..total];
+        let has_status = body.starts_with(b"HTTP/1.0 200 OK");
+        let payload = b"GEMINI-OS fetch test payload 0.5.0";
+        let has_payload = body.windows(payload.len()).any(|window| window == payload);
+        if !has_status || !has_payload {
+            write_line(b"net-selftest: bad response\n");
+            return 85;
+        }
+        write_line(b"net-selftest: HTTP/1.0 200 OK from 10.0.2.2:39001\n");
+        return 44;
     }
     if mode == 1 {
         // Read from the kernel higher half (supervisor-only pages). This must

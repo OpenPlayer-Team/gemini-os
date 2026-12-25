@@ -5,7 +5,7 @@
 //! become a user-space `init` process in 0.7. The AI service ELF will be
 //! loaded through this same path in phase 0.6-B.
 
-use gemini_abi::{CAP_CONSOLE, CAP_IPC};
+use gemini_abi::{CAP_CONSOLE, CAP_IPC, CAP_NET};
 
 use crate::ipc::{self, Endpoint};
 use crate::proc;
@@ -40,12 +40,12 @@ pub struct Started {
 ///
 /// The supervisor creates the channel, passes one endpoint to the process as
 /// handle 1 and keeps the other endpoint for the terminal task. Capabilities
-/// granted: `CAP_CONSOLE | CAP_IPC` only.
+/// granted: `CAP_CONSOLE | CAP_IPC | CAP_NET` (client sockets only).
 pub fn start_ipc_selftest() -> Result<Started, &'static str> {
     let file = limine::module(0).ok_or("module 0 missing")?;
     let bytes = file.bytes().ok_or("module 0 unreadable")?;
     let (terminal_ep, service_ep) = ipc::create_channel().ok_or("no free IPC channel")?;
-    let caps = CAP_CONSOLE | CAP_IPC;
+    let caps = CAP_CONSOLE | CAP_IPC | CAP_NET;
     match proc::spawn_user(bytes, 2, caps, Some(service_ep)) {
         Ok(pid) => {
             // SAFETY: single CPU, called during boot before the terminal task.

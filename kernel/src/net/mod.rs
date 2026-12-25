@@ -42,6 +42,13 @@ const SERVER_REQUEST_MAX: usize = 512;
 const PING_ID: u16 = 0x4745;
 const PING_DATA: &[u8] = b"GEMINI-OS ping payload!!";
 const RECENT_TICKS: u64 = 50;
+const SOCKET_RX: usize = 16 * 1024;
+const SOCKET_MSS: usize = 1200;
+const SOCKET_SYN_RTO_TICKS: u64 = 20;
+const SOCKET_SYN_MAX_RETRIES: u8 = 5;
+const SOCKET_PORT_BASE: u16 = 50000;
+/// Maximum number of client TCP sockets in the kernel pool.
+pub const MAX_SOCKETS: usize = 2;
 
 /// Result of the boot-time NIC initialisation.
 pub struct NetInfo {
@@ -95,6 +102,8 @@ pub enum NetError {
     DnsFailed,
     /// The HTTP response is malformed.
     BadResponse,
+    /// The socket is not in a valid state for the operation.
+    BadSocket,
 }
 
 impl NetError {
@@ -114,6 +123,7 @@ impl NetError {
             Self::ConnectionReset => "connection reset by peer",
             Self::DnsFailed => "DNS lookup failed",
             Self::BadResponse => "malformed HTTP response",
+            Self::BadSocket => "invalid socket state",
         }
     }
 }
@@ -401,7 +411,50 @@ struct ServerConn {
     last_tick: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SockState {
+    Free,
+    Idle,
+    SynSent,
+    Established,
+    Failed,
+}
+
+struct Socket {
+    state: SockState,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    local_port: u16,
+    our_seq: u32,
+    their_seq: u32,
+    rx: [u8; SOCKET_RX],
+    rx_head: usize,
+    rx_len: usize,
+    rx_closed: bool,
+    syn_last: u64,
+    syn_rto: u64,
+    syn_retries: u8,
+}
+
+#[allow(clippy::large_const_arrays)]
+const EMPTY_SOCKET: Socket = Socket {
+    state: SockState::Free,
+    remote_ip: Ipv4Addr::UNSPECIFIED,
+    remote_port: 0,
+    local_port: 0,
+    our_seq: 0,
+    their_seq: 0,
+    rx: [0; SOCKET_RX],
+    rx_head: 0,
+    rx_len: 0,
+    rx_closed: false,
+    syn_last: 0,
+    syn_rto: 0,
+    syn_retries: 0,
+};
+
 struct NetState {
+    sockets: [Socket; MAX_SOCKETS],
     nic: e1000::E1000,
     mac: [u8; 6],
     config: NetConfig,
@@ -443,6 +496,7 @@ pub fn init() -> Option<NetInfo> {
         link_up: nic.link_up(),
     };
     let state = NetState {
+        sockets: [EMPTY_SOCKET; MAX_SOCKETS],
         mac: info.mac,
         nic,
         config: NetConfig {
@@ -516,6 +570,7 @@ pub fn available() -> bool {
 pub fn poll() {
     if let Some(net) = state_mut() {
         net.poll_rx();
+        net.poll_sockets();
     }
 }
 
@@ -644,6 +699,327 @@ pub fn fetch(host: &str, port: u16, path: &str) -> Result<FetchOutput, NetError>
     let mut out = FetchOutput::new();
     net.fetch_impl(host, port, path, &mut out)?;
     Ok(out)
+}
+
+/// Connection status of a kernel socket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SocketStatus {
+    Pending,
+    Established,
+    Failed,
+}
+
+/// Result of a non-blocking socket receive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SocketRecv {
+    Data(usize),
+    WouldBlock,
+    Eof,
+    Reset,
+}
+
+/// Result of polling a blocked DNS resolve.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DnsPoll {
+    Pending,
+    Resolved(Ipv4Addr),
+    Failed,
+}
+
+/// Allocate a free socket slot for the current process.
+pub fn socket_alloc() -> Option<u8> {
+    let net = state_mut()?;
+    if !net.config.configured {
+        return None;
+    }
+    let index = net
+        .sockets
+        .iter()
+        .position(|socket| socket.state == SockState::Free)?;
+    net.sockets[index] = Socket {
+        state: SockState::Idle,
+        ..EMPTY_SOCKET
+    };
+    Some(index as u8)
+}
+
+/// Start a TCP connect on `slot` to `ip` (octets packed big-endian) and
+/// `port`. Sends the SYN and returns; progress is driven by [`poll`].
+pub fn socket_connect_start(slot: u8, ip: u32, port: u16) -> Result<(), NetError> {
+    let net = state_mut().ok_or(NetError::NoNic)?;
+    if !net.config.configured {
+        return Err(NetError::NotConfigured);
+    }
+    if port == 0 {
+        return Err(NetError::BadAddress);
+    }
+    let target = Ipv4Addr::new(
+        (ip >> 24) as u8,
+        (ip >> 16) as u8,
+        (ip >> 8) as u8,
+        ip as u8,
+    );
+    if target.is_unspecified()
+        || target.is_limited_broadcast()
+        || target.is_subnet_broadcast(net.config.mask)
+    {
+        return Err(NetError::BadAddress);
+    }
+    let index = slot as usize;
+    if index >= MAX_SOCKETS || net.sockets[index].state != SockState::Idle {
+        return Err(NetError::BadSocket);
+    }
+    let next_hop = net.next_hop(target);
+    let dst_mac = net.resolve_arp(next_hop)?;
+    let local_port = SOCKET_PORT_BASE + (net.tcp_conn_counter as u16 % 1000);
+    net.tcp_conn_counter = net.tcp_conn_counter.wrapping_add(1);
+    let initial = net.next_initial_seq();
+    let tick = now();
+    {
+        let socket = &mut net.sockets[index];
+        socket.state = SockState::SynSent;
+        socket.remote_ip = target;
+        socket.remote_port = port;
+        socket.local_port = local_port;
+        socket.our_seq = initial;
+        socket.their_seq = 0;
+        socket.rx_head = 0;
+        socket.rx_len = 0;
+        socket.rx_closed = false;
+        socket.syn_last = tick;
+        socket.syn_rto = SOCKET_SYN_RTO_TICKS;
+        socket.syn_retries = 0;
+    }
+    if !net.send_tcp(target, dst_mac, local_port, port, initial, 0, FLAG_SYN, &[]) {
+        net.sockets[index].state = SockState::Idle;
+        return Err(NetError::BadSocket);
+    }
+    Ok(())
+}
+
+/// Status of a socket connect attempt.
+pub fn socket_connect_status(slot: u8) -> SocketStatus {
+    let Some(net) = state_mut() else {
+        return SocketStatus::Failed;
+    };
+    let Some(socket) = net.sockets.get(slot as usize) else {
+        return SocketStatus::Failed;
+    };
+    match socket.state {
+        SockState::SynSent | SockState::Idle => SocketStatus::Pending,
+        SockState::Established => SocketStatus::Established,
+        _ => SocketStatus::Failed,
+    }
+}
+
+/// True when a socket receive would not return `WouldBlock`.
+pub fn socket_readable(slot: u8) -> bool {
+    let Some(net) = state_mut() else {
+        return true;
+    };
+    let Some(socket) = net.sockets.get(slot as usize) else {
+        return true;
+    };
+    socket.rx_len > 0
+        || socket.rx_closed
+        || matches!(socket.state, SockState::Failed | SockState::Free)
+}
+
+/// Non-blocking receive from a socket.
+pub fn socket_recv(slot: u8, out: &mut [u8]) -> SocketRecv {
+    let Some(net) = state_mut() else {
+        return SocketRecv::Reset;
+    };
+    let Some(socket) = net.sockets.get_mut(slot as usize) else {
+        return SocketRecv::Reset;
+    };
+    if socket.rx_len > 0 {
+        let count = out.len().min(socket.rx_len);
+        out[..count].copy_from_slice(&socket.rx[socket.rx_head..socket.rx_head + count]);
+        socket.rx_head += count;
+        socket.rx_len -= count;
+        if socket.rx_len == 0 {
+            socket.rx_head = 0;
+        }
+        return SocketRecv::Data(count);
+    }
+    if socket.state == SockState::Failed {
+        return SocketRecv::Reset;
+    }
+    if socket.rx_closed || matches!(socket.state, SockState::Free) {
+        return SocketRecv::Eof;
+    }
+    SocketRecv::WouldBlock
+}
+
+/// Send bytes on an established socket, in MSS-sized segments.
+pub fn socket_send(slot: u8, data: &[u8]) -> Result<usize, NetError> {
+    let net = state_mut().ok_or(NetError::NoNic)?;
+    let index = slot as usize;
+    if index >= MAX_SOCKETS || net.sockets[index].state != SockState::Established {
+        return Err(NetError::BadSocket);
+    }
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let target = net.sockets[index].remote_ip;
+    let next_hop = net.next_hop(target);
+    let dst_mac = net.resolve_arp(next_hop)?;
+    let mut sent = 0usize;
+    while sent < data.len() {
+        let chunk = (data.len() - sent).min(SOCKET_MSS);
+        let (local_port, remote_port, seq, ack) = {
+            let socket = &net.sockets[index];
+            (
+                socket.local_port,
+                socket.remote_port,
+                socket.our_seq,
+                socket.their_seq,
+            )
+        };
+        if !net.send_tcp(
+            target,
+            dst_mac,
+            local_port,
+            remote_port,
+            seq,
+            ack,
+            FLAG_PSH | FLAG_ACK,
+            &data[sent..sent + chunk],
+        ) {
+            return Err(NetError::TooLong);
+        }
+        net.sockets[index].our_seq = seq.wrapping_add(chunk as u32);
+        sent += chunk;
+    }
+    Ok(sent)
+}
+
+/// Close a socket: send FIN when established and return the slot to the pool.
+pub fn socket_close(slot: u8) {
+    let Some(net) = state_mut() else {
+        return;
+    };
+    let index = slot as usize;
+    if index >= MAX_SOCKETS {
+        return;
+    }
+    let (state, target, local_port, remote_port, seq, ack) = {
+        let socket = &net.sockets[index];
+        (
+            socket.state,
+            socket.remote_ip,
+            socket.local_port,
+            socket.remote_port,
+            socket.our_seq,
+            socket.their_seq,
+        )
+    };
+    if state == SockState::Established {
+        let next_hop = net.next_hop(target);
+        if let Some(dst_mac) = net.arp.lookup(next_hop) {
+            net.send_tcp(
+                target,
+                dst_mac,
+                local_port,
+                remote_port,
+                seq,
+                ack,
+                FLAG_FIN | FLAG_ACK,
+                &[],
+            );
+        }
+    }
+    net.sockets[index] = EMPTY_SOCKET;
+}
+
+/// Abort a pending connect (timeout): mark it failed and wake readers.
+pub fn socket_abort(slot: u8) {
+    if let Some(net) = state_mut() {
+        if let Some(socket) = net.sockets.get_mut(slot as usize) {
+            if socket.state != SockState::Free {
+                socket.state = SockState::Failed;
+                socket.rx_closed = true;
+            }
+        }
+    }
+}
+
+/// Start an asynchronous DNS A lookup; progress is driven by [`poll`].
+pub fn socket_dns_start(name: &str) -> Result<(), NetError> {
+    let net = state_mut().ok_or(NetError::NoNic)?;
+    if !net.config.configured {
+        return Err(NetError::NotConfigured);
+    }
+    if net.config.dns.is_unspecified() {
+        return Err(NetError::NoDns);
+    }
+    let server = net.config.dns;
+    let next_hop = net.next_hop(server);
+    net.resolve_arp(next_hop)?;
+    let id = (net.ip_id ^ 0x534F).wrapping_add(now() as u16);
+    let local_port = DNS_LOCAL_PORT.wrapping_add(1);
+    let mut query = [0u8; 512];
+    let Some(qlen) = dns::build_query(&mut query, id, name) else {
+        return Err(NetError::BadName);
+    };
+    let mut datagram = [0u8; 512];
+    let Some(ulen) = udp::build(
+        &mut datagram,
+        net.config.ip,
+        server,
+        local_port,
+        dns::DNS_PORT,
+        &query[..qlen],
+    ) else {
+        return Err(NetError::TooLong);
+    };
+    net.dns_wait = Some(DnsWait {
+        id,
+        local_port,
+        server,
+        done: false,
+        answer: None,
+    });
+    let dst_mac = net.arp.lookup(next_hop).unwrap_or(BROADCAST_MAC);
+    if !net.send_ipv4(
+        dst_mac,
+        net.config.ip,
+        server,
+        IPPROTO_UDP,
+        &datagram[..ulen],
+    ) {
+        net.dns_wait = None;
+        return Err(NetError::TooLong);
+    }
+    net.stats.udp_tx = net.stats.udp_tx.wrapping_add(1);
+    Ok(())
+}
+
+/// Poll the asynchronous DNS lookup.
+pub fn socket_dns_poll() -> DnsPoll {
+    let Some(net) = state_mut() else {
+        return DnsPoll::Failed;
+    };
+    match net.dns_wait {
+        Some(wait) if wait.done => match wait.answer {
+            Some(answer) => DnsPoll::Resolved(answer.ip),
+            None => DnsPoll::Failed,
+        },
+        _ => DnsPoll::Pending,
+    }
+}
+
+/// True when the DNS lookup finished (resolved or failed).
+pub fn socket_dns_finished() -> bool {
+    socket_dns_poll() != DnsPoll::Pending
+}
+
+/// Clear the asynchronous DNS lookup state.
+pub fn socket_dns_reset() {
+    if let Some(net) = state_mut() {
+        net.dns_wait = None;
+    }
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -838,8 +1214,10 @@ impl NetState {
         }
         let deadline = now().wrapping_add(ARP_TIMEOUT_TICKS);
         let mut next_send = now();
+        let mut spins: u32 = 0;
         loop {
-            if now() >= deadline {
+            spins = spins.wrapping_add(1);
+            if now() >= deadline || spins > 200_000_000 {
                 return Err(NetError::ArpTimeout);
             }
             if now() >= next_send {
@@ -1171,6 +1549,18 @@ impl NetState {
             self.handle_tcp_client(header, &segment, src_mac);
             return;
         }
+        for index in 0..MAX_SOCKETS {
+            let socket = &self.sockets[index];
+            if socket.state != SockState::Free
+                && socket.state != SockState::Idle
+                && segment.dst_port == socket.local_port
+                && segment.src_port == socket.remote_port
+                && header.src == socket.remote_ip
+            {
+                self.handle_tcp_socket(index, header, &segment, src_mac);
+                return;
+            }
+        }
         if segment.dst_port == SERVER_PORT {
             self.handle_tcp_server(header, &segment, src_mac);
         }
@@ -1261,6 +1651,135 @@ impl NetState {
     fn request_complete(&self) -> bool {
         let request = &self.server.request[..self.server.request_len];
         find_bytes(request, b"\r\n\r\n").is_some()
+    }
+
+    fn handle_tcp_socket(
+        &mut self,
+        index: usize,
+        header: &Ipv4Header,
+        segment: &TcpSegment<'_>,
+        src_mac: [u8; 6],
+    ) {
+        let dst_mac = self.arp.lookup(header.src).unwrap_or(src_mac);
+        let mut reply: Option<(u32, u32, u8)> = None;
+        {
+            let socket = &mut self.sockets[index];
+            match socket.state {
+                SockState::SynSent => {
+                    if segment.flags & FLAG_RST != 0 {
+                        socket.state = SockState::Failed;
+                        socket.rx_closed = true;
+                    } else if segment.flags & FLAG_SYN != 0
+                        && segment.flags & FLAG_ACK != 0
+                        && segment.ack == socket.our_seq.wrapping_add(1)
+                    {
+                        socket.their_seq = segment.seq.wrapping_add(1);
+                        socket.our_seq = socket.our_seq.wrapping_add(1);
+                        socket.state = SockState::Established;
+                        socket.rx_closed = false;
+                        reply = Some((socket.our_seq, socket.their_seq, FLAG_ACK));
+                    }
+                }
+                SockState::Established => {
+                    if segment.flags & FLAG_RST != 0 {
+                        socket.state = SockState::Failed;
+                        socket.rx_closed = true;
+                    } else {
+                        let mut need_ack = false;
+                        let data = segment.payload;
+                        if !data.is_empty() {
+                            if segment.seq == socket.their_seq {
+                                if socket.rx_head > 0
+                                    && socket.rx_head + socket.rx_len + data.len() > SOCKET_RX
+                                {
+                                    socket.rx.copy_within(
+                                        socket.rx_head..socket.rx_head + socket.rx_len,
+                                        0,
+                                    );
+                                    socket.rx_head = 0;
+                                }
+                                if socket.rx_len + data.len() <= SOCKET_RX {
+                                    let start = socket.rx_head + socket.rx_len;
+                                    socket.rx[start..start + data.len()].copy_from_slice(data);
+                                    socket.rx_len += data.len();
+                                    socket.their_seq =
+                                        socket.their_seq.wrapping_add(data.len() as u32);
+                                }
+                            }
+                            need_ack = true;
+                        }
+                        if segment.flags & FLAG_FIN != 0 {
+                            let fin_seq = segment.seq.wrapping_add(data.len() as u32);
+                            if fin_seq == socket.their_seq {
+                                socket.their_seq = socket.their_seq.wrapping_add(1);
+                                socket.rx_closed = true;
+                                need_ack = true;
+                            }
+                        }
+                        if need_ack {
+                            reply = Some((socket.our_seq, socket.their_seq, FLAG_ACK));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((seq, ack, flags)) = reply {
+            let local_port = self.sockets[index].local_port;
+            let remote_port = self.sockets[index].remote_port;
+            self.send_tcp(
+                header.src,
+                dst_mac,
+                local_port,
+                remote_port,
+                seq,
+                ack,
+                flags,
+                &[],
+            );
+        }
+    }
+
+    fn poll_sockets(&mut self) {
+        let now = now();
+        for index in 0..MAX_SOCKETS {
+            if self.sockets[index].state != SockState::SynSent {
+                continue;
+            }
+            if now
+                < self.sockets[index]
+                    .syn_last
+                    .wrapping_add(self.sockets[index].syn_rto)
+            {
+                continue;
+            }
+            if self.sockets[index].syn_retries >= SOCKET_SYN_MAX_RETRIES {
+                self.sockets[index].state = SockState::Failed;
+                self.sockets[index].rx_closed = true;
+                continue;
+            }
+            let target = self.sockets[index].remote_ip;
+            let next_hop = self.next_hop(target);
+            let Some(dst_mac) = self.arp.lookup(next_hop) else {
+                continue;
+            };
+            let local_port = self.sockets[index].local_port;
+            let remote_port = self.sockets[index].remote_port;
+            let seq = self.sockets[index].our_seq;
+            self.sockets[index].syn_retries = self.sockets[index].syn_retries.wrapping_add(1);
+            self.sockets[index].syn_rto = (self.sockets[index].syn_rto * 2).min(80);
+            self.sockets[index].syn_last = now;
+            self.send_tcp(
+                target,
+                dst_mac,
+                local_port,
+                remote_port,
+                seq,
+                0,
+                FLAG_SYN,
+                &[],
+            );
+        }
     }
 
     fn next_initial_seq(&mut self) -> u32 {

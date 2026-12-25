@@ -1,6 +1,6 @@
-# Test e risultati — 0.5.0, 0.6-A1 e 0.6-A2
+# Test e risultati — 0.5.0, 0.6-A1, 0.6-A2 e 0.6-A3
 
-Report della build **0.5.0** verificata il 25 dicembre 2026 in questo ambiente, con l'aggiunta delle fasi **0.6-A1** (processi Ring 3 e syscall) e **0.6-A2** (IPC, capability, supervisore). Tutti i numeri, gli hash e le righe di log qui riportati vengono dalle esecuzioni reali. Le voci non eseguite sono elencate in [Non eseguito](#non-eseguito).
+Report della build **0.5.0** verificata il 25 dicembre 2026 in questo ambiente, con l'aggiunta delle fasi **0.6-A1** (processi Ring 3 e syscall), **0.6-A2** (IPC, capability, supervisore) e **0.6-A3 parziale** (socket API per processi). Tutti i numeri, gli hash e le righe di log qui riportati vengono dalle esecuzioni reali. Le voci non eseguite sono elencate in [Non eseguito](#non-eseguito).
 
 ## 0.6-A1 — Processi Ring 3, scheduler, ELF loader, syscall (25 dicembre 2026)
 
@@ -58,7 +58,29 @@ Righe reali del log seriale (bios):
 [gemini] User: pid 3 exited with code 43
 ```
 
-Il PID 3 (mode 2) si blocca in `ipc_recv` sull'handle 1; il terminale verifica lo stato `Blocked`, invia `ping`, il servizio risponde `pong`, verifica che `ipc_wait(1, 30)` scada (ritorno 0) ed esce con 43. Nuovi controlli: riga `Supervisor: ipc selftest pid 3 started, caps console+ipc, handle 1`, `IPC: sent 4 bytes "ping" to blocked pid 3`, `[user] ipc-selftest: received ping`, `IPC: pid 3 replied "pong" (4 bytes)`, `[user] ipc-selftest: wait timeout ok`, `User: pid 3 exited with code 43`, assenza di `ipc-selftest: bad ping`. Messaggio finale: `RESULT: QEMU boot test PASSED [bios|uefi] (0.5.0, x86_64, 139 checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace + ipc)`.
+Il PID 3 (mode 2) si blocca in `ipc_recv` sull'handle 1; il terminale verifica lo stato `Blocked`, invia `ping`, il servizio risponde `pong`, verifica che `ipc_wait(1, 30)` scada (ritorno 0). Nella fase 0.6-A3 il PID 3 prosegue con il test socket ed esce con 44 (vedi sezione 0.6-A3). Nuovi controlli: riga `Supervisor: ipc selftest pid 3 started, caps console+ipc, handle 1`, `IPC: sent 4 bytes "ping" to blocked pid 3`, `[user] ipc-selftest: received ping`, `IPC: pid 3 replied "pong" (4 bytes)`, `[user] ipc-selftest: wait timeout ok`, `User: pid 3 exited with code 43`, assenza di `ipc-selftest: bad ping`. Messaggio finale (0.6-A2): `RESULT: QEMU boot test PASSED [bios|uefi] (0.5.0, x86_64, 139 checks + ... + ipc)`.
+
+## 0.6-A3 — Socket API per processi, parziale (25 dicembre 2026)
+
+| Verifica | Comando | Esito |
+|---|---|---|
+| Test host | `cargo test --workspace --exclude gemini-kernel --locked --offline` | **119 test superati**, 0 falliti |
+| Clippy host, kernel, user-selftest | `cargo clippy ... -- -D warnings` | Pulito (0 warning) |
+| Build kernel + ISO + ELF utente | `./scripts/build-iso.sh` | ISO 5.101.568 byte, SHA256 `f65851459889532c84beba2c3c6f00c1699c0098e223ceda764bac289369ed0d`; `user-selftest.elf` 19.640 byte |
+| Test QEMU BIOS | `./tests/boot_qemu.sh` | **PASSED** [bios], 144 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace + ipc + sockets |
+| Test QEMU UEFI | `OVMF_CODE=... OVMF_VARS=... ./tests/boot_qemu.sh uefi` | **PASSED** [uefi], 144 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace + ipc + sockets |
+
+Il test QEMU avvia una seconda istanza di `python3 -m http.server` su `127.0.0.1:39001` (`GEMINI_USER_HTTP_PORT`, directory `build/http-root`). Il PID 3 in Ring 3 usa le syscall `net_socket`, `net_resolve`, `net_connect`, `net_send`, `net_recv`, `net_close` per scaricare `http://10.0.2.2:39001/index.html` (QEMU user-mode: `10.0.2.2` è l'host). Righe reali del log seriale:
+
+```text
+[gemini] Supervisor: ipc selftest pid 3 started, caps console+ipc+net, handle 1 (19640 byte ELF)
+[user] net-selftest: HTTP/1.0 200 OK from 10.0.2.2:39001
+[gemini] User: pid 3 exited with code 44
+```
+
+Nuovi controlli: `net-selftest: HTTP/1.0 200 OK from 10.0.2.2:39001`, `User: pid 3 exited with code 44`, assenza di `net-selftest: socket failed`, `connect failed`, `recv failed`, `bad response`. Messaggio finale: `RESULT: QEMU boot test PASSED [bios|uefi] (0.5.0, x86_64, 144 checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace + ipc + sockets)`.
+
+Limiti dichiarati di 0.6-A3: un socket TCP client per processo; il percorso TCP ritrasmette solo il SYN (RTO 200 ms, raddoppio, 5 tentativi), non ritrasmette i dati, non riassembla segmenti fuori ordine e non ha controllo di congestione; il buffer di ricezione kernel è 16 KiB; `net_send` invia in segmenti da 1200 byte senza attendere ACK; DNS A è risolto in modo asincrono con attesa bloccante (timeout 3 s).
 
 ## Ambiente
 

@@ -97,6 +97,7 @@ pick_port() {
 
 HOSTFWD_PORT="${GEMINI_HOSTFWD_PORT:-$(pick_port)}"
 HTTP_PORT="${GEMINI_HTTP_PORT:-$(pick_port)}"
+USER_HTTP_PORT="${GEMINI_USER_HTTP_PORT:-39001}"
 
 QEMU_ARGS=(-cdrom "$ISO" -boot d -display none -vga std -no-reboot)
 if [ "$FW" = "uefi" ]; then
@@ -148,6 +149,23 @@ done
 if [ "$HTTP_READY" -ne 1 ]; then
     echo "error: host HTTP server did not start on 127.0.0.1:$HTTP_PORT" >&2
     kill "$HTTP_PID" 2>/dev/null || true
+    exit 2
+fi
+# Second server on a fixed port for the user-space socket self-test
+# (guest connects to 10.0.2.2:$USER_HTTP_PORT).
+python3 -m http.server "$USER_HTTP_PORT" --bind 127.0.0.1 --directory "$ROOT/build/http-root" >/dev/null 2>&1 &
+USER_HTTP_PID=$!
+USER_HTTP_READY=0
+for _ in $(seq 1 50); do
+    if curl -sf --max-time 1 "http://127.0.0.1:$USER_HTTP_PORT/index.html" >/dev/null 2>&1; then
+        USER_HTTP_READY=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$USER_HTTP_READY" -ne 1 ]; then
+    echo "error: user-test HTTP server did not start on 127.0.0.1:$USER_HTTP_PORT" >&2
+    kill "$HTTP_PID" "$USER_HTTP_PID" 2>/dev/null || true
     exit 2
 fi
 
@@ -261,10 +279,12 @@ wait_boot() {
 }
 
 stop_http() {
-    if [ -n "${HTTP_PID:-}" ] && kill -0 "$HTTP_PID" 2>/dev/null; then
-        kill "$HTTP_PID" 2>/dev/null || true
-        wait "$HTTP_PID" 2>/dev/null || true
-    fi
+    for pid in "${HTTP_PID:-}" "${USER_HTTP_PID:-}"; do
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
 }
 
 cleanup() {
@@ -646,13 +666,18 @@ check_has_in "$LOG_A" "[user] user-selftest: hello from ring 3"
 check_has_in "$LOG_A" "User: pid 1 exited with code 42"
 check_has_in "$LOG_A" "User: pid 2 killed by CPU exception vector=14 error=0x5"
 check_has_not "user-selftest: FAIL isolation read returned"
-check_has_in "$LOG_A" "Supervisor: ipc selftest pid 3 started, caps console+ipc, handle 1"
+check_has_in "$LOG_A" "Supervisor: ipc selftest pid 3 started, caps console+ipc+net, handle 1"
 check_has_in "$LOG_A" "IPC: sent 4 bytes \"ping\" to blocked pid 3"
 check_has_in "$LOG_A" "[user] ipc-selftest: received ping"
 check_has_in "$LOG_A" "IPC: pid 3 replied \"pong\" (4 bytes)"
 check_has_in "$LOG_A" "[user] ipc-selftest: wait timeout ok"
-check_has_in "$LOG_A" "User: pid 3 exited with code 43"
+check_has_in "$LOG_A" "net-selftest: HTTP/1.0 200 OK from 10.0.2.2:39001"
+check_has_in "$LOG_A" "User: pid 3 exited with code 44"
 check_has_not "ipc-selftest: bad ping"
+check_has_not "net-selftest: socket failed"
+check_has_not "net-selftest: connect failed"
+check_has_not "net-selftest: recv failed"
+check_has_not "net-selftest: bad response"
 check_has_in "$LOG_A" "Terminal: line editor ready (max 69 chars, history 16 entries)"
 check_has_in "$LOG_A" "Kernel: GEMINI-OS ${VERSION} x86_64, interrupts active"
 check_has_in "$LOG_A" 'Console input: "gemini"'
@@ -823,4 +848,4 @@ if [ "$failures" -ne 0 ] || [ "$boot_a_ok" -ne 1 ] || [ "$boot_b_ok" -ne 1 ] \
     echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_a_ok=$boot_a_ok, boot_b_ok=$boot_b_ok, keyboard_ok=$keyboard_ok, edit_ok=$edit_ok, nav_ok=$nav_ok, commands_ok=$commands_ok, history_ok=$history_ok, clear_ok=$clear_ok, fs_ok=$fs_ok, perm_ok=$perm_ok, scroll_ok=$scroll_ok, persist_ok=$persist_ok, net_ok=$net_ok, firewall_ok=$firewall_ok, dhcp_static_ok=$dhcp_static_ok, net_b_ok=$net_b_ok, service_ok=$service_ok, blocked_ok=$blocked_ok, allowed_ok=$allowed_ok, restored_ok=$restored_ok)"
     exit 1
 fi
-echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace + ipc)"
+echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace + ipc + sockets)"

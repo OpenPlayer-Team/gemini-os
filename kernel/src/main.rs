@@ -437,7 +437,7 @@ pub extern "C" fn _start() -> ! {
     // Supervisor (0.6-A2): IPC channel + Ring 3 service with capabilities.
     match proc::supervisor::start_ipc_selftest() {
         Ok(started) => log.ok(format_args!(
-            "Supervisor: ipc selftest pid {} started, caps console+ipc, handle 1 ({} byte ELF)",
+            "Supervisor: ipc selftest pid {} started, caps console+ipc+net, handle 1 ({} byte ELF)",
             started.pid, started.bytes
         )),
         Err(reason) => log.warn(format_args!(

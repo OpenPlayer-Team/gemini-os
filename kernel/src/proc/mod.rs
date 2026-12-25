@@ -20,15 +20,19 @@ use core::slice;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use gemini_abi::{
-    CAP_CONSOLE, CAP_IPC, EAGAIN, EFAULT, EINVAL, ENOSYS, EPERM, SYS_EXIT, SYS_GETPID,
-    SYS_IPC_RECV, SYS_IPC_SEND, SYS_IPC_WAIT, SYS_WRITE, SYS_YIELD,
+    CAP_CONSOLE, CAP_IPC, CAP_NET, EAGAIN, EBADF, ECONNREFUSED, ECONNRESET, EFAULT, EHOSTUNREACH,
+    EINVAL, EMFILE, ENOSYS, EPERM, ETIMEDOUT, SYS_EXIT, SYS_GETPID, SYS_IPC_RECV, SYS_IPC_SEND,
+    SYS_IPC_WAIT, SYS_NET_CLOSE, SYS_NET_CONNECT, SYS_NET_RECV, SYS_NET_RESOLVE, SYS_NET_SEND,
+    SYS_NET_SOCKET, SYS_WRITE, SYS_YIELD,
 };
 use gemini_memory::pmm::PAGE_SIZE;
+use gemini_net::Ipv4Addr;
 
 use crate::arch::x86_64::KERNEL_CS;
 use crate::arch::x86_64::gdt::{self, KERNEL_DATA_SELECTOR, USER_CS, USER_DS};
 use crate::arch::x86_64::idt::InterruptFrame;
 use crate::ipc::{self, Endpoint, MAX_HANDLES};
+use crate::net::{self, DnsPoll, NetError, SocketRecv, SocketStatus};
 use crate::sync::SyncUnsafeCell;
 use crate::{console, paging, pmm, timer};
 
@@ -55,6 +59,9 @@ enum WaitKind {
     None,
     IpcRecv { handle: u64 },
     IpcWait { handle: u64, deadline: u64 },
+    NetConnect { slot: u8, deadline: u64 },
+    NetRecv { slot: u8, deadline: u64 },
+    NetResolve { deadline: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +81,7 @@ struct Task {
     quantum: u32,
     caps: u32,
     handles: [Option<Endpoint>; MAX_HANDLES],
+    socket: Option<u8>,
     wait: WaitKind,
 }
 
@@ -87,6 +95,7 @@ const EMPTY_TASK: Task = Task {
     quantum: 0,
     caps: 0,
     handles: [None; MAX_HANDLES],
+    socket: None,
     wait: WaitKind::None,
 };
 
@@ -239,6 +248,7 @@ pub fn start_terminal(entry: extern "C" fn() -> !) -> ! {
             quantum: u32::MAX,
             caps: 0,
             handles: [None; MAX_HANDLES],
+            socket: None,
             wait: WaitKind::None,
         };
         *CURRENT.get() = 0;
@@ -295,6 +305,7 @@ pub fn spawn_user(
             quantum: QUANTUM_TICKS,
             caps,
             handles,
+            socket: None,
             wait: WaitKind::None,
         };
     }
@@ -369,19 +380,23 @@ fn switch_to(next: usize, current_frame: *mut InterruptFrame) -> *mut InterruptF
 /// Finish the current user task and switch to the next runnable task.
 fn finish_task(current: usize, frame: *mut InterruptFrame) -> *mut InterruptFrame {
     // SAFETY: single CPU, interrupts disabled.
-    let (pml4, kind, handles) = unsafe {
+    let (pml4, kind, handles, socket) = unsafe {
         let task = &mut (*TASKS.get())[current];
-        let values = (task.pml4, task.kind, task.handles);
+        let values = (task.pml4, task.kind, task.handles, task.socket);
         task.state = TaskState::Unused;
         task.pml4 = 0;
         task.frame_rsp = 0;
         task.caps = 0;
         task.handles = [None; MAX_HANDLES];
+        task.socket = None;
         task.wait = WaitKind::None;
         values
     };
     for endpoint in handles.into_iter().flatten() {
         ipc::close(endpoint);
+    }
+    if let Some(slot) = socket {
+        net::socket_close(slot);
     }
     if kind == TaskKind::User && pml4 != 0 {
         paging::destroy_user_address_space(pml4);
@@ -452,11 +467,11 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         panic!("syscall outside a user task");
     }
     // SAFETY: frame and task are valid while interrupts are disabled.
-    let (number, a1, a2, a3, kind, state, pid, caps) = unsafe {
+    let (number, a1, a2, a3, a4, kind, state, pid, caps) = unsafe {
         let f = &*frame;
         let task = &(*TASKS.get())[current];
         (
-            f.rax, f.rdi, f.rsi, f.rdx, task.kind, task.state, task.pid, task.caps,
+            f.rax, f.rdi, f.rsi, f.rdx, f.r10, task.kind, task.state, task.pid, task.caps,
         )
     };
     if kind != TaskKind::User || state != TaskState::Running {
@@ -469,6 +484,8 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     let required_cap = match number {
         SYS_WRITE => Some(CAP_CONSOLE),
         SYS_IPC_SEND | SYS_IPC_RECV | SYS_IPC_WAIT => Some(CAP_IPC),
+        SYS_NET_SOCKET | SYS_NET_CONNECT | SYS_NET_SEND | SYS_NET_RECV | SYS_NET_CLOSE
+        | SYS_NET_RESOLVE => Some(CAP_NET),
         _ => None,
     };
     if let Some(cap) = required_cap {
@@ -512,6 +529,21 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> *mut InterruptFrame {
             Err(next_frame) => return next_frame,
         },
         SYS_IPC_WAIT => match sys_ipc_wait(current, frame, a1, a2) {
+            Ok(value) => value,
+            Err(next_frame) => return next_frame,
+        },
+        SYS_NET_SOCKET => sys_net_socket(current),
+        SYS_NET_CONNECT => match sys_net_connect(current, frame, a1, a2, a3, a4) {
+            Ok(value) => value,
+            Err(next_frame) => return next_frame,
+        },
+        SYS_NET_SEND => sys_net_send(current, a1, a2, a3),
+        SYS_NET_RECV => match sys_net_recv(current, frame, a1, a2, a3, a4) {
+            Ok(value) => value,
+            Err(next_frame) => return next_frame,
+        },
+        SYS_NET_CLOSE => sys_net_close(current, a1),
+        SYS_NET_RESOLVE => match sys_net_resolve(current, frame, a1, a2, a3) {
             Ok(value) => value,
             Err(next_frame) => return next_frame,
         },
@@ -674,9 +706,243 @@ fn wake_blocked() {
                     };
                     readable || now >= deadline
                 }
+                WaitKind::NetConnect { slot, deadline } => {
+                    net::socket_connect_status(slot) != SocketStatus::Pending || now >= deadline
+                }
+                WaitKind::NetRecv { slot, deadline } => {
+                    net::socket_readable(slot) || now >= deadline
+                }
+                WaitKind::NetResolve { deadline } => net::socket_dns_finished() || now >= deadline,
             };
             if ready {
                 task.state = TaskState::Ready;
+            }
+        }
+    }
+}
+
+fn socket_slot(current: usize, fd: u64) -> Option<u8> {
+    if fd != 1 {
+        return None;
+    }
+    // SAFETY: single CPU; current is in range.
+    unsafe { (*TASKS.get())[current].socket }
+}
+
+fn net_error(error: NetError) -> i64 {
+    match error {
+        NetError::Timeout | NetError::ArpTimeout => ETIMEDOUT,
+        NetError::ConnectionRefused => ECONNREFUSED,
+        NetError::ConnectionReset => ECONNRESET,
+        NetError::NoDns | NetError::DnsFailed => EHOSTUNREACH,
+        _ => EINVAL,
+    }
+}
+
+fn sys_net_socket(current: usize) -> i64 {
+    // SAFETY: single CPU; current is in range.
+    if unsafe { (*TASKS.get())[current].socket.is_some() } {
+        return EMFILE;
+    }
+    match net::socket_alloc() {
+        Some(slot) => {
+            // SAFETY: single CPU.
+            unsafe {
+                (*TASKS.get())[current].socket = Some(slot);
+            }
+            1
+        }
+        None => EMFILE,
+    }
+}
+
+fn sys_net_connect(
+    current: usize,
+    frame: *mut InterruptFrame,
+    fd: u64,
+    ip: u64,
+    port: u64,
+    timeout_ms: u64,
+) -> Result<i64, *mut InterruptFrame> {
+    let Some(slot) = socket_slot(current, fd) else {
+        return Ok(EBADF);
+    };
+    let now = timer::ticks();
+    // SAFETY: single CPU; current is in range.
+    let previous = unsafe { (*TASKS.get())[current].wait };
+    let deadline = match previous {
+        WaitKind::NetConnect {
+            slot: waited_slot,
+            deadline,
+        } if waited_slot == slot => deadline,
+        _ => {
+            if let Err(error) = net::socket_connect_start(slot, ip as u32, port as u16) {
+                return Ok(net_error(error));
+            }
+            let wait_ticks = timeout_ms.max(1).saturating_add(9) / 10;
+            now.saturating_add(wait_ticks)
+        }
+    };
+    match net::socket_connect_status(slot) {
+        SocketStatus::Established => Ok(0),
+        SocketStatus::Failed => Ok(ECONNREFUSED),
+        SocketStatus::Pending => {
+            if now >= deadline {
+                net::socket_abort(slot);
+                return Ok(ETIMEDOUT);
+            }
+            Err(block_current(
+                current,
+                frame,
+                WaitKind::NetConnect { slot, deadline },
+            ))
+        }
+    }
+}
+
+fn sys_net_send(current: usize, fd: u64, ptr: u64, len: u64) -> i64 {
+    let Some(slot) = socket_slot(current, fd) else {
+        return EBADF;
+    };
+    if len == 0 || len > 16 * 1024 {
+        return EINVAL;
+    }
+    if !uaccess::valid_current(ptr, len) {
+        return EFAULT;
+    }
+    // SAFETY: validated user-readable range in the current address space.
+    let bytes = unsafe { slice::from_raw_parts(ptr as *const u8, len as usize) };
+    match net::socket_send(slot, bytes) {
+        Ok(sent) => sent as i64,
+        Err(error) => net_error(error),
+    }
+}
+
+fn sys_net_recv(
+    current: usize,
+    frame: *mut InterruptFrame,
+    fd: u64,
+    ptr: u64,
+    max_len: u64,
+    timeout_ms: u64,
+) -> Result<i64, *mut InterruptFrame> {
+    let Some(slot) = socket_slot(current, fd) else {
+        return Ok(EBADF);
+    };
+    if max_len == 0 || max_len > 16 * 1024 {
+        return Ok(EINVAL);
+    }
+    if !uaccess::writable_current(ptr, max_len) {
+        return Ok(EFAULT);
+    }
+    let now = timer::ticks();
+    // SAFETY: single CPU; current is in range.
+    let previous = unsafe { (*TASKS.get())[current].wait };
+    let deadline = match previous {
+        WaitKind::NetRecv {
+            slot: waited_slot,
+            deadline,
+        } if waited_slot == slot => deadline,
+        _ => {
+            if timeout_ms == 0 {
+                return Ok(EAGAIN);
+            }
+            let wait_ticks = timeout_ms.saturating_add(9) / 10;
+            now.saturating_add(wait_ticks)
+        }
+    };
+    // SAFETY: writable range validated above in the current address space.
+    let out = unsafe { slice::from_raw_parts_mut(ptr as *mut u8, max_len as usize) };
+    match net::socket_recv(slot, out) {
+        SocketRecv::Data(received) => Ok(received as i64),
+        SocketRecv::Eof => Ok(0),
+        SocketRecv::Reset => Ok(ECONNRESET),
+        SocketRecv::WouldBlock => {
+            if now >= deadline {
+                Ok(ETIMEDOUT)
+            } else {
+                Err(block_current(
+                    current,
+                    frame,
+                    WaitKind::NetRecv { slot, deadline },
+                ))
+            }
+        }
+    }
+}
+
+fn sys_net_close(current: usize, fd: u64) -> i64 {
+    let Some(slot) = socket_slot(current, fd) else {
+        return EBADF;
+    };
+    net::socket_close(slot);
+    // SAFETY: single CPU.
+    unsafe {
+        (*TASKS.get())[current].socket = None;
+    }
+    0
+}
+
+fn sys_net_resolve(
+    current: usize,
+    frame: *mut InterruptFrame,
+    name_ptr: u64,
+    name_len: u64,
+    out_ptr: u64,
+) -> Result<i64, *mut InterruptFrame> {
+    if name_len == 0 || name_len > 253 {
+        return Ok(EINVAL);
+    }
+    if !uaccess::valid_current(name_ptr, name_len) || !uaccess::writable_current(out_ptr, 4) {
+        return Ok(EFAULT);
+    }
+    // SAFETY: validated user-readable range in the current address space.
+    let name_bytes = unsafe { slice::from_raw_parts(name_ptr as *const u8, name_len as usize) };
+    let Ok(name) = core::str::from_utf8(name_bytes) else {
+        return Ok(EINVAL);
+    };
+    if let Some(ip) = Ipv4Addr::parse(name) {
+        // SAFETY: validated 4-byte writable user range.
+        unsafe {
+            ptr::copy_nonoverlapping(ip.0.as_ptr(), out_ptr as *mut u8, 4);
+        }
+        return Ok(0);
+    }
+    let now = timer::ticks();
+    // SAFETY: single CPU; current is in range.
+    let previous = unsafe { (*TASKS.get())[current].wait };
+    let deadline = match previous {
+        WaitKind::NetResolve { deadline } => deadline,
+        _ => {
+            if let Err(error) = net::socket_dns_start(name) {
+                return Ok(net_error(error));
+            }
+            now.saturating_add(300)
+        }
+    };
+    match net::socket_dns_poll() {
+        DnsPoll::Resolved(ip) => {
+            net::socket_dns_reset();
+            // SAFETY: validated 4-byte writable user range.
+            unsafe {
+                ptr::copy_nonoverlapping(ip.0.as_ptr(), out_ptr as *mut u8, 4);
+            }
+            Ok(0)
+        }
+        DnsPoll::Failed => {
+            net::socket_dns_reset();
+            Ok(EHOSTUNREACH)
+        }
+        DnsPoll::Pending => {
+            if now >= deadline {
+                net::socket_dns_reset();
+                Ok(ETIMEDOUT)
+            } else {
+                Err(block_current(
+                    current,
+                    frame,
+                    WaitKind::NetResolve { deadline },
+                ))
             }
         }
     }
