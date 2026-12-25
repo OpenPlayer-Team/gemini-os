@@ -1,6 +1,6 @@
 //! Framebuffer text console with scrolling, boot log and editable input line.
 //!
-//! GEMINI-OS 0.4 renders a fixed 78x45 ASCII grid with the 8x8 font (scale 2 on
+//! GEMINI-OS 0.5 renders a fixed 78x45 ASCII grid with the 8x8 font (scale 2 on
 //! 1280x800). Boot lines, terminal output and the editable input line scroll
 //! when the grid is full. The input line never wraps: the prompt takes 8 cells
 //! and the line holds at most 69 characters. The console is a kernel terminal,
@@ -318,7 +318,7 @@ pub fn redraw() {
     fb.draw_text(
         16,
         footer_y as isize,
-        "Milestone 0.4 | terminal | GemFS v1 | ATA PIO | PIT 100 Hz | PS/2 IRQ1",
+        "Milestone 0.5 | e1000 | TCP/IP stack | HTTP :8080 | GemFS v1 | ATA PIO",
         MUTED,
         1,
     );

@@ -4,30 +4,36 @@ version = 4
 
 [[package]]
 name = "gemini-alloc"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "gemini-ata"
-version = "0.4.0"
+version = "0.5.0"
+
+[[package]]
+name = "gemini-e1000"
+version = "0.5.0"
 
 [[package]]
 name = "gemini-framebuffer"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "gemini-fs"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "gemini-kernel"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "gemini-alloc",
  "gemini-ata",
+ "gemini-e1000",
  "gemini-framebuffer",
  "gemini-fs",
  "gemini-keyboard",
  "gemini-memory",
+ "gemini-net",
  "gemini-pit",
  "gemini-serial",
  "gemini-shell",
@@ -35,20 +41,24 @@ dependencies = [
 
 [[package]]
 name = "gemini-keyboard"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "gemini-memory"
-version = "0.4.0"
+version = "0.5.0"
+
+[[package]]
+name = "gemini-net"
+version = "0.5.0"
 
 [[package]]
 name = "gemini-pit"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "gemini-serial"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "gemini-shell"
-version = "0.4.0"
+version = "0.5.0"

@@ -1,12 +1,13 @@
-//! GEMINI-OS 0.4.0 kernel entry point.
+//! GEMINI-OS 0.5.0 kernel entry point.
 //!
 //! Bare-metal x86_64 kernel loaded by Limine (protocol base revision 6).
-//! Milestone 0.4 adds disk storage: ATA PIO driver for the primary master,
-//! the GemFS v1 filesystem with permissions, and terminal file commands.
-//! Milestone 0.3 provides the interactive terminal (editable input line,
-//! history, built-in commands). Milestone 0.2 provides memory management
-//! (bitmap PMM, own page tables for the heap, free-list heap), own GDT/TSS and
-//! IDT, PIC remapping, PIT timer, PS/2 keyboard on IRQ1 and the framebuffer
+//! Milestone 0.5 adds networking: Intel e1000 82540EM driver (polled DMA
+//! rings), IPv4 stack (ARP, ICMP, UDP, TCP, DHCP, DNS), firewall rules,
+//! HTTP/1.0 service on port 8080 and terminal network commands.
+//! Milestone 0.4 added disk storage (ATA PIO + GemFS v1). Milestone 0.3
+//! provides the interactive terminal (editable input line, history, built-in
+//! commands). Milestone 0.2 provides memory management, own GDT/TSS and IDT,
+//! PIC remapping, PIT timer, PS/2 keyboard on IRQ1 and the framebuffer
 //! text console.
 
 #![no_std]
@@ -26,7 +27,9 @@ mod heap;
 mod input;
 mod limine;
 mod memory;
+mod net;
 mod paging;
+mod pci;
 mod pmm;
 mod sync;
 mod terminal;
@@ -321,6 +324,25 @@ pub extern "C" fn _start() -> ! {
             "Disk: no ATA drive on primary master; filesystem commands unavailable"
         )),
     }
+    match net::init() {
+        Some(info) => {
+            let mac = net::format_mac(&info.mac);
+            if info.link_up {
+                log.ok(format_args!(
+                    "Net: Intel e1000 82540EM, MAC {}, link up",
+                    mac.as_str()
+                ));
+            } else {
+                log.warn(format_args!(
+                    "Net: Intel e1000 82540EM, MAC {}, link down",
+                    mac.as_str()
+                ));
+            }
+        }
+        None => log.info(format_args!(
+            "Net: no e1000 NIC found; networking commands unavailable"
+        )),
+    }
     arch::x86_64::pic::unmask(0);
     arch::x86_64::pic::unmask(1);
 
@@ -369,6 +391,21 @@ pub extern "C" fn _start() -> ! {
         ));
     }
 
+    if net::available() {
+        match net::dhcp() {
+            Ok(lease) => {
+                let prefix = gemini_net::Ipv4Addr::prefix_from_mask(lease.mask).unwrap_or(0);
+                log.ok(format_args!(
+                    "Net: DHCP {}/{} gateway {} dns {}, lease {} s",
+                    lease.ip, prefix, lease.gateway, lease.dns, lease.lease
+                ));
+            }
+            Err(reason) => log.info(format_args!(
+                "Net: DHCP failed ({reason}); use 'netconfig IP MASK GATEWAY DNS'"
+            )),
+        }
+    }
+
     log.ok(format_args!(
         "Terminal: line editor ready (max {} chars, history {} entries)",
         gemini_shell::LINE_MAX,
@@ -392,6 +429,7 @@ pub extern "C" fn _start() -> ! {
         unsafe {
             core::arch::asm!("sti; hlt", options(nomem, nostack));
         }
+        net::poll();
         while let Some(event) = input::pop() {
             let redraw = match event {
                 KeyEvent::Char(ch) => editor.insert(ch),

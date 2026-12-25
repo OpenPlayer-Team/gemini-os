@@ -1,0 +1,11 @@
+[package]
+name = "gemini-e1000"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "GEMINI-OS Intel e1000 (82540EM) register and descriptor definitions with host-testable helpers"
+publish = false
+
+[dependencies]
