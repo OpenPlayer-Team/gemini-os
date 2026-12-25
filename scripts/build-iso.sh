@@ -50,8 +50,9 @@ for path in "$BIOS_SYS" "$BIOS_CD" "$UEFI_CD" "$UEFI_BOOT"; do
     fi
 done
 
-make -C "$LIMINE_DIR"
-LIMINE_TOOL="$(find_file limine)"
+LIMINE_FILES_DIR="$(dirname "$BIOS_SYS")"
+make -C "$LIMINE_FILES_DIR"
+LIMINE_TOOL="$LIMINE_FILES_DIR/limine"
 if [[ -z "$LIMINE_TOOL" || ! -x "$LIMINE_TOOL" ]]; then
     echo "Could not build the Limine host utility." >&2
     exit 1
