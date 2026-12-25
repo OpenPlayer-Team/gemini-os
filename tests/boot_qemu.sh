@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
-# Automated QEMU boot + interactive terminal test for GEMINI-OS 0.3.0 (x86_64).
+# Automated two-boot QEMU test for GEMINI-OS 0.4.0 (x86_64).
 #
 # Usage:
 #   tests/boot_qemu.sh              # legacy BIOS boot (SeaBIOS)
-#   tests/boot_qemu.sh uefi         # UEFI boot (OVMF/EDK2 on Q35)
+#   tests/boot_qemu.sh uefi         # UEFI boot (OVMF/EDK2, -machine pc)
 #
-# The chosen ISO is booted headless and the serial log is captured under
-# build/logs/. Once GEMINI-OS:BOOT_OK appears, the test drives the PS/2
-# keyboard through the QEMU monitor (sendkey):
+# The chosen ISO is booted headless with a blank 1 MiB raw disk attached as
+# ATA primary master and the serial log is captured under build/logs/. Once
+# GEMINI-OS:BOOT_OK appears, the test drives the PS/2 keyboard through the
+# QEMU monitor (sendkey).
+#
+# Boot A (fresh disk):
 #   1. "geminix" + Backspace + Enter      -> Console input "gemini" (unknown command)
 #   2. "hlp", Left, Left, "e" + Enter     -> left-arrow editing runs "help"
 #   3. "elp", Home, "h", End + Enter      -> Home/End run "help" again
 #   4. real commands: mem, echo alpha beta, ticks, uptime, version
-#   5. Up/Up/Down/Down history browsing, then "history"
-#   6. "clear" + help/mem/uptime, optional screendump
-#   7. 30 empty lines overflow the 45-row grid, then "ticks" still works
+#   5. Up/Up/Down/Down history browsing, then "history" (8 entries)
+#   6. "clear" + help/mem/uptime
+#   7. filesystem: disk (not formatted), ls, format, format again (refused),
+#      mkdir, write, chmod, permission denied, cat, ls, rmdir, rm, mode change
+#   8. "clear" + disk, ls /, ls docs, cat docs/note.txt, optional screendump
+#   9. 30 empty lines overflow the 45-row grid, then "ticks" still works
+#
+# Boot B (same disk image, new QEMU process): disk, ls, cat, permission denied,
+# directory not empty, write a new file, disk counters again.
 # Exit status 0 means every check passed.
 set -euo pipefail
 
@@ -24,11 +33,19 @@ FW="${1:-${GEMINI_FW:-bios}}"
 
 case "$FW" in
     bios)
-        DEFAULT_LOG="$ROOT/build/logs/qemu-boot.log"
+        LOG_A="${QEMU_LOG:-$ROOT/build/logs/qemu-boot.log}"
+        LOG_B="${QEMU_LOG:-$ROOT/build/logs/qemu-boot-reboot.log}"
+        if [ -n "${QEMU_LOG:-}" ]; then
+            LOG_B="${QEMU_LOG%.log}-reboot.log"
+        fi
         EXPECT_FW="Firmware: x86 BIOS"
         ;;
     uefi)
-        DEFAULT_LOG="$ROOT/build/logs/qemu-boot-uefi.log"
+        LOG_A="${QEMU_LOG:-$ROOT/build/logs/qemu-boot-uefi.log}"
+        LOG_B="${QEMU_LOG:-$ROOT/build/logs/qemu-boot-uefi-reboot.log}"
+        if [ -n "${QEMU_LOG:-}" ]; then
+            LOG_B="${QEMU_LOG%.log}-reboot.log"
+        fi
         EXPECT_FW="Firmware: EFI64"
         ;;
     *)
@@ -38,7 +55,7 @@ case "$FW" in
 esac
 
 ISO="${GEMINI_ISO:-$ROOT/build/gemini-os-${VERSION}-x86_64.iso}"
-LOG="${QEMU_LOG:-$DEFAULT_LOG}"
+DISK="${GEMINI_DISK:-$ROOT/build/gemini-test-disk-${FW}.img}"
 QEMU_BIN="${QEMU:-qemu-system-x86_64}"
 TIMEOUT="${QEMU_TIMEOUT:-60}"
 KEY_TIMEOUT="${QEMU_KEY_TIMEOUT:-20}"
@@ -83,19 +100,23 @@ if [ "$FW" = "uefi" ]; then
     fi
     mkdir -p "$ROOT/build"
     cp "$OVMF_VARS" "$ROOT/build/ovmf-vars.fd"
-    QEMU_ARGS=(-machine q35 -m 512M "${QEMU_ARGS[@]}"
+    QEMU_ARGS=(-machine pc -m 512M "${QEMU_ARGS[@]}"
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE"
         -drive "if=pflash,format=raw,unit=1,file=$ROOT/build/ovmf-vars.fd")
 else
     QEMU_ARGS=(-m 256M "${QEMU_ARGS[@]}")
 fi
+QEMU_ARGS+=(-drive "file=$DISK,format=raw,if=none,id=gd"
+    -device "ide-hd,drive=gd,bus=ide.0,unit=0")
 
-mkdir -p "$(dirname "$LOG")"
-rm -f "$LOG"
+mkdir -p "$(dirname "$LOG_A")" "$(dirname "$DISK")"
+rm -f "$LOG_A" "$LOG_B"
+rm -f "$DISK"
+truncate -s 1048576 "$DISK"
 
 # Start QEMU with a telnet monitor on localhost so the test can inject PS/2
 # keys with `sendkey`. The port is random by default; set QEMU_MONITOR_PORT to
-# force one.
+# force one. The serial log goes to the file named by $LOG.
 PORT="${QEMU_MONITOR_PORT:-0}"
 start_qemu() {
     local attempt
@@ -137,7 +158,29 @@ type_keys() {
     done
 }
 
-# Wait until a literal string appears in the serial log (up to KEY_TIMEOUT).
+# Type plain ASCII text with QEMU key names.
+type_text() {
+    local text="$1" ch key i
+    for ((i = 0; i < ${#text}; i++)); do
+        ch="${text:i:1}"
+        case "$ch" in
+            " ") key="spc" ;;
+            "/") key="slash" ;;
+            ".") key="dot" ;;
+            *) key="$ch" ;;
+        esac
+        monitor_send "sendkey $key" || true
+        sleep 0.04
+    done
+}
+
+# Type one command line and press Enter.
+run_cmd() {
+    type_text "$1"
+    type_keys ret
+}
+
+# Wait until a literal string appears in the current serial log.
 wait_log() {
     local needle="$1"
     local deadline=$((SECONDS + KEY_TIMEOUT))
@@ -164,8 +207,21 @@ wait_log_count() {
     return 1
 }
 
-echo "==> Booting $ISO in QEMU [${FW}] (timeout ${TIMEOUT}s, serial log: $LOG)"
-start_qemu
+# Wait for the BOOT_OK marker of the current QEMU process.
+wait_boot() {
+    local deadline=$((SECONDS + TIMEOUT))
+    while kill -0 "$QEMU_PID" 2>/dev/null; do
+        if grep -aq "GEMINI-OS:BOOT_OK" "$LOG" 2>/dev/null; then
+            sleep 0.2
+            break
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            break
+        fi
+        sleep 0.2
+    done
+    grep -aq "GEMINI-OS:BOOT_OK" "$LOG" 2>/dev/null
+}
 
 cleanup() {
     if kill -0 "$QEMU_PID" 2>/dev/null; then
@@ -173,38 +229,27 @@ cleanup() {
         wait "$QEMU_PID" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT
 
-boot_ok=0
-timed_out=0
-deadline=$((SECONDS + TIMEOUT))
-while kill -0 "$QEMU_PID" 2>/dev/null; do
-    if grep -aq "GEMINI-OS:BOOT_OK" "$LOG" 2>/dev/null; then
-        boot_ok=1
-        sleep 0.2
-        break
-    fi
-    if [ "$SECONDS" -ge "$deadline" ]; then
-        timed_out=1
-        break
-    fi
-    sleep 0.2
-done
-if [ "$boot_ok" -eq 0 ] && kill -0 "$QEMU_PID" 2>/dev/null; then
-    if grep -aq "GEMINI-OS:BOOT_OK" "$LOG" 2>/dev/null; then
-        boot_ok=1
-    fi
-fi
-
+boot_a_ok=0
+boot_b_ok=0
 keyboard_ok=0
 edit_ok=0
 nav_ok=0
 commands_ok=0
 history_ok=0
 clear_ok=0
+fs_ok=0
+perm_ok=0
 scroll_ok=0
+persist_ok=0
 
-if [ "$boot_ok" -eq 1 ]; then
+LOG="$LOG_A"
+echo "==> Boot A: $ISO in QEMU [${FW}] with fresh disk $DISK (timeout ${TIMEOUT}s, log: $LOG)"
+start_qemu
+trap cleanup EXIT
+
+if wait_boot; then
+    boot_a_ok=1
     sleep 0.4
 
     # 1. Backspace, Enter and unknown command.
@@ -244,15 +289,13 @@ if [ "$boot_ok" -eq 1 ]; then
     if wait_log_count "[terminal] GEMINI-OS ${VERSION} (x86_64" 2; then
         history_ok=1
     fi
-    # Up (version), Up (uptime), Down (version), Down (empty draft), then "history".
     # Stored entries: 1 gemini, 2 help, 3 mem, 4 echo alpha beta, 5 ticks,
-    # 6 uptime, 7 version, 8 history (the command is recorded before it runs;
-    # consecutive duplicates are not stored).
+    # 6 uptime, 7 version, 8 history.
     type_keys up up down down h i s t o r y ret
     wait_log '[terminal] History: 8 entries (oldest first)' || history_ok=0
     wait_log '4  echo alpha beta' || history_ok=0
 
-    # 6. clear + fresh commands on the empty screen.
+    # 6. clear + fresh built-in commands on the empty screen.
     type_keys c l e a r ret
     if wait_log '[terminal] Screen cleared.'; then
         clear_ok=1
@@ -264,8 +307,79 @@ if [ "$boot_ok" -eq 1 ]; then
     type_keys u p t i m e ret
     wait_log_count '[terminal] Uptime: ' 2 || clear_ok=0
 
-    # Optional screenshot: header, help/mem/uptime output and fresh prompt.
-    if [ -n "${GEMINI_SCREENSHOT:-}" ] && [ "$clear_ok" -eq 1 ]; then
+    # 7. Filesystem on the blank disk: format, directories, files, permissions.
+    run_cmd "disk"
+    if wait_log '[terminal] ATA PIO primary master: QEMU HARDDISK, 2048 sectors (1024 KiB)'; then
+        fs_ok=1
+    fi
+    wait_log "[terminal] GemFS: not formatted (use 'format')" || fs_ok=0
+    run_cmd "ls"
+    wait_log '[terminal] ls: /: filesystem not formatted' || fs_ok=0
+    run_cmd "format"
+    wait_log '[terminal] GemFS: formatted, v1, 2048 blocks (1024 KiB), 2030 data blocks, 64 inodes' || fs_ok=0
+    run_cmd "format"
+    wait_log "[terminal] GemFS: already formatted; use 'format force' to erase it" || fs_ok=0
+    run_cmd "disk"
+    wait_log '[terminal] GemFS v1: 2048 blocks (1024 KiB), 2030/2030 blocks free, 63/64 inodes free' || fs_ok=0
+    run_cmd "mkdir docs"
+    wait_log '[terminal] Created directory docs' || fs_ok=0
+    run_cmd "mkdir empty"
+    wait_log '[terminal] Created directory empty' || fs_ok=0
+    run_cmd "write docs/note.txt hello gemini os"
+    wait_log '[terminal] Wrote 15 bytes to docs/note.txt' || fs_ok=0
+    run_cmd "chmod 400 docs/note.txt"
+    wait_log '[terminal] Changed mode of docs/note.txt to 400' || fs_ok=0
+    run_cmd "write docs/note.txt blocked"
+    if wait_log '[terminal] write: docs/note.txt: permission denied'; then
+        perm_ok=1
+    fi
+    run_cmd "cat docs/note.txt"
+    wait_log '[terminal] hello gemini os' || fs_ok=0
+    run_cmd "ls docs"
+    wait_log '[terminal] ls docs: 1 entries' || fs_ok=0
+    wait_log '-r--------    15 note.txt' || perm_ok=0
+    run_cmd "rmdir docs"
+    wait_log '[terminal] rmdir: docs: directory not empty' || fs_ok=0
+    run_cmd "rmdir empty"
+    wait_log '[terminal] Removed directory empty' || fs_ok=0
+    run_cmd "rm missing.txt"
+    wait_log '[terminal] rm: missing.txt: not found' || fs_ok=0
+    run_cmd "cat docs"
+    wait_log '[terminal] cat: docs: is a directory' || fs_ok=0
+    run_cmd "write locked.txt secret data"
+    wait_log '[terminal] Wrote 11 bytes to locked.txt' || fs_ok=0
+    run_cmd "chmod 000 locked.txt"
+    wait_log '[terminal] Changed mode of locked.txt to 000' || fs_ok=0
+    run_cmd "cat locked.txt"
+    wait_log '[terminal] cat: locked.txt: permission denied' || perm_ok=0
+    run_cmd "write tmp.txt temporary"
+    wait_log '[terminal] Wrote 9 bytes to tmp.txt' || fs_ok=0
+    run_cmd "rm tmp.txt"
+    wait_log '[terminal] Removed file tmp.txt' || fs_ok=0
+    run_cmd "chmod 600 locked.txt"
+    wait_log '[terminal] Changed mode of locked.txt to 600' || fs_ok=0
+    run_cmd "cat locked.txt"
+    wait_log '[terminal] secret data' || perm_ok=0
+    run_cmd "ls /"
+    wait_log '[terminal] ls /: 2 entries' || fs_ok=0
+    wait_log 'drwxr-xr-x    32 docs/' || fs_ok=0
+    wait_log '-rw-------    11 locked.txt' || perm_ok=0
+    run_cmd "disk"
+    wait_log '[terminal] GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free' || fs_ok=0
+
+    # 8. clear + disk listing for a readable screenshot.
+    run_cmd "clear"
+    wait_log_count '[terminal] Screen cleared.' 2 || clear_ok=0
+    run_cmd "disk"
+    wait_log_count '[terminal] GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free' 2 || fs_ok=0
+    run_cmd "ls /"
+    wait_log_count '[terminal] ls /: 2 entries' 2 || fs_ok=0
+    run_cmd "ls docs"
+    wait_log_count '[terminal] ls docs: 1 entries' 2 || fs_ok=0
+    run_cmd "cat docs/note.txt"
+    wait_log_count '[terminal] hello gemini os' 2 || perm_ok=0
+    sleep 0.3
+    if [ -n "${GEMINI_SCREENSHOT:-}" ]; then
         case "$GEMINI_SCREENSHOT" in
             /*) shot="$GEMINI_SCREENSHOT" ;;
             *) shot="$ROOT/$GEMINI_SCREENSHOT" ;;
@@ -275,7 +389,7 @@ if [ "$boot_ok" -eq 1 ]; then
         sleep 0.8
     fi
 
-    # 7. Scrolling: 30 empty input lines overflow the 45-row grid; the next
+    # 9. Scrolling: 30 empty input lines overflow the 45-row grid; the next
     # real command must still work and be logged.
     for _ in $(seq 1 30); do
         monitor_send "sendkey ret" || true
@@ -290,20 +404,70 @@ fi
 cleanup
 trap - EXIT
 
+# Boot B: same disk image, new QEMU process. No format: state must persist.
+LOG="$LOG_B"
+echo "==> Boot B: same disk after restart (log: $LOG)"
+start_qemu
+trap cleanup EXIT
+
+if wait_boot; then
+    boot_b_ok=1
+    sleep 0.4
+    persist_ok=1
+
+    run_cmd "disk"
+    wait_log '[terminal] ATA PIO primary master: QEMU HARDDISK, 2048 sectors (1024 KiB)' || persist_ok=0
+    wait_log '[terminal] GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free' || persist_ok=0
+    run_cmd "ls /"
+    wait_log '[terminal] ls /: 2 entries' || persist_ok=0
+    wait_log 'drwxr-xr-x    32 docs/' || persist_ok=0
+    wait_log '-rw-------    11 locked.txt' || persist_ok=0
+    run_cmd "ls docs"
+    wait_log '[terminal] ls docs: 1 entries' || persist_ok=0
+    wait_log '-r--------    15 note.txt' || persist_ok=0
+    run_cmd "cat docs/note.txt"
+    wait_log '[terminal] hello gemini os' || persist_ok=0
+    run_cmd "cat locked.txt"
+    wait_log '[terminal] secret data' || persist_ok=0
+    run_cmd "write docs/note.txt changed"
+    wait_log '[terminal] write: docs/note.txt: permission denied' || persist_ok=0
+    run_cmd "rmdir docs"
+    wait_log '[terminal] rmdir: docs: directory not empty' || persist_ok=0
+    run_cmd "write reboot.txt persisted after reboot"
+    wait_log '[terminal] Wrote 22 bytes to reboot.txt' || persist_ok=0
+    run_cmd "cat reboot.txt"
+    wait_log '[terminal] persisted after reboot' || persist_ok=0
+    run_cmd "disk"
+    wait_log '[terminal] GemFS v1: 2048 blocks (1024 KiB), 2025/2030 blocks free, 59/64 inodes free' || persist_ok=0
+fi
+
+cleanup
+trap - EXIT
+
 failures=0
 checks=0
 check_has() {
     checks=$((checks + 1))
-    if grep -aFq -- "$1" "$LOG" 2>/dev/null; then
+    if grep -aFq -- "$1" "$LOG_A" "$LOG_B" 2>/dev/null; then
         echo "  PASS  contains: $1"
     else
         echo "  FAIL  missing:  $1"
         failures=$((failures + 1))
     fi
 }
+check_has_in() {
+    local file="$1" needle="$2"
+    checks=$((checks + 1))
+    if grep -aFq -- "$needle" "$file" 2>/dev/null; then
+        echo "  PASS  contains: $needle"
+    else
+        echo "  FAIL  missing:  $needle"
+        failures=$((failures + 1))
+    fi
+}
 check_has_not() {
     checks=$((checks + 1))
-    if grep -aFq -- "$1" "$LOG" 2>/dev/null; then
+    if grep -aFq -- "$1" "$LOG_A" "$LOG_B" 2>/dev/null; then
         echo "  FAIL  unexpected: $1"
         failures=$((failures + 1))
     else
@@ -311,48 +475,95 @@ check_has_not() {
     fi
 }
 
-echo "==> Checking serial log"
-check_has "GEMINI-OS:BOOT_OK version=${VERSION} arch=x86_64 mode=terminal"
-check_has "Limine handoff: Limine"
-check_has "protocol base revision 6"
-check_has "Kernel cmdline: gemini.mode=terminal"
-check_has "$EXPECT_FW"
-check_has "Serial COM1: 16550 UART, 115200 8N1, loopback passed"
-check_has "Framebuffer: "
-check_has "32 bpp RGB"
-check_has "HHDM: direct map offset 0x"
-check_has "Memory map: "
-check_has "MiB usable"
-check_has "CPU: GDT loaded (CS=0x8), TSS active (TR=0x18)"
-check_has "CPU: IDT loaded (256 vectors, limit 4095)"
-check_has "PIC: 8259 remapped to vectors 32-47"
-check_has "APIC: LINT0 ExtINT unmasked (0x"
-check_has "for PIC pass-through"
-check_has "PMM: bitmap, "
-check_has "frames free"
-check_has "Paging: 64 pages mapped at 0xffffff0000000000 (own PT)"
-check_has "Heap: 256 KiB free-list, Vec/Box self-test OK (sum 5050, leaked 0 B)"
-check_has "Timer: PIT channel 0 at 100 Hz armed (divisor 11932)"
-check_has "Keyboard: PS/2 enabled on IRQ1, scancode set 1, ACK ok"
-check_has "Interrupts: IF=1, #BP (int3) self-test passed, iretq resumed kernel"
-check_has "Timer: tick self-test passed (10 IRQ0 ticks)"
-check_has "Terminal: line editor ready (max 69 chars, history 16 entries)"
-check_has "Kernel: GEMINI-OS ${VERSION} x86_64, interrupts active"
-check_has 'Console input: "gemini"'
-check_has "Unknown command: 'gemini'. Type 'help' for the list."
-check_has 'Console input: "help"'
-check_has "[terminal] Commands: help, mem, ticks, uptime, version, history, echo, clear"
-check_has "[terminal] Physical memory: "
-check_has "[terminal] Kernel heap: 256 KiB total, "
-check_has 'Console input: "echo alpha beta"'
-check_has "[terminal] alpha beta"
-check_has "[terminal] Ticks: "
-check_has "[terminal] Uptime: "
-check_has "[terminal] GEMINI-OS ${VERSION} (x86_64, bare-metal, no_std)"
-check_has "[terminal] History: 8 entries (oldest first)"
-check_has "4  echo alpha beta"
-check_has "[terminal] Screen cleared."
-check_has 'Console input: "history"'
+echo "==> Checking serial logs"
+check_has_in "$LOG_A" "GEMINI-OS:BOOT_OK version=${VERSION} arch=x86_64 mode=terminal"
+check_has_in "$LOG_A" "Limine handoff: Limine"
+check_has_in "$LOG_A" "protocol base revision 6"
+check_has_in "$LOG_A" "Kernel cmdline: gemini.mode=terminal"
+check_has_in "$LOG_A" "$EXPECT_FW"
+check_has_in "$LOG_A" "Serial COM1: 16550 UART, 115200 8N1, loopback passed"
+check_has_in "$LOG_A" "Framebuffer: "
+check_has_in "$LOG_A" "32 bpp RGB"
+check_has_in "$LOG_A" "HHDM: direct map offset 0x"
+check_has_in "$LOG_A" "Memory map: "
+check_has_in "$LOG_A" "MiB usable"
+check_has_in "$LOG_A" "CPU: GDT loaded (CS=0x8), TSS active (TR=0x18)"
+check_has_in "$LOG_A" "CPU: IDT loaded (256 vectors, limit 4095)"
+check_has_in "$LOG_A" "PIC: 8259 remapped to vectors 32-47"
+check_has_in "$LOG_A" "APIC: LINT0 ExtINT unmasked (0x"
+check_has_in "$LOG_A" "for PIC pass-through"
+check_has_in "$LOG_A" "PMM: bitmap, "
+check_has_in "$LOG_A" "frames free"
+check_has_in "$LOG_A" "Paging: 64 pages mapped at 0xffffff0000000000 (own PT)"
+check_has_in "$LOG_A" "Heap: 256 KiB free-list, Vec/Box self-test OK (sum 5050, leaked 0 B)"
+check_has_in "$LOG_A" "Timer: PIT channel 0 at 100 Hz armed (divisor 11932)"
+check_has_in "$LOG_A" "Keyboard: PS/2 enabled on IRQ1, scancode set 1, ACK ok"
+check_has_in "$LOG_A" "Disk: ATA PIO primary master, QEMU HARDDISK, 2048 sectors (1024 KiB)"
+check_has_in "$LOG_A" "Interrupts: IF=1, #BP (int3) self-test passed, iretq resumed kernel"
+check_has_in "$LOG_A" "Timer: tick self-test passed (10 IRQ0 ticks)"
+check_has_in "$LOG_A" "Terminal: line editor ready (max 69 chars, history 16 entries)"
+check_has_in "$LOG_A" "Kernel: GEMINI-OS ${VERSION} x86_64, interrupts active"
+check_has_in "$LOG_A" 'Console input: "gemini"'
+check_has_in "$LOG_A" "Unknown command: 'gemini'. Type 'help' for the list."
+check_has_in "$LOG_A" 'Console input: "help"'
+check_has_in "$LOG_A" "[terminal] Commands: help, mem, ticks, uptime, version, history, echo, clear"
+check_has_in "$LOG_A" "[terminal] Filesystem: disk, format [force], ls [DIR], cat FILE, write FILE TEXT,"
+check_has_in "$LOG_A" "[terminal] Filesystem: mkdir DIR, rm FILE, rmdir DIR, chmod MODE PATH."
+check_has_in "$LOG_A" "[terminal] Physical memory: "
+check_has_in "$LOG_A" "[terminal] Kernel heap: 256 KiB total, "
+check_has_in "$LOG_A" 'Console input: "echo alpha beta"'
+check_has_in "$LOG_A" "[terminal] alpha beta"
+check_has_in "$LOG_A" "[terminal] Ticks: "
+check_has_in "$LOG_A" "[terminal] Uptime: "
+check_has_in "$LOG_A" "[terminal] GEMINI-OS ${VERSION} (x86_64, bare-metal, no_std)"
+check_has_in "$LOG_A" "[terminal] History: 8 entries (oldest first)"
+check_has_in "$LOG_A" "4  echo alpha beta"
+check_has_in "$LOG_A" "[terminal] Screen cleared."
+check_has_in "$LOG_A" 'Console input: "history"'
+check_has_in "$LOG_A" "[terminal] ATA PIO primary master: QEMU HARDDISK, 2048 sectors (1024 KiB)"
+check_has_in "$LOG_A" "[terminal] GemFS: not formatted (use 'format')"
+check_has_in "$LOG_A" "[terminal] ls: /: filesystem not formatted"
+check_has_in "$LOG_A" "[terminal] GemFS: formatted, v1, 2048 blocks (1024 KiB), 2030 data blocks, 64 inodes"
+check_has_in "$LOG_A" "[terminal] GemFS: already formatted; use 'format force' to erase it"
+check_has_in "$LOG_A" "[terminal] GemFS v1: 2048 blocks (1024 KiB), 2030/2030 blocks free, 63/64 inodes free"
+check_has_in "$LOG_A" "[terminal] Created directory docs"
+check_has_in "$LOG_A" "[terminal] Created directory empty"
+check_has_in "$LOG_A" "[terminal] Wrote 15 bytes to docs/note.txt"
+check_has_in "$LOG_A" "[terminal] Changed mode of docs/note.txt to 400"
+check_has_in "$LOG_A" "[terminal] write: docs/note.txt: permission denied"
+check_has_in "$LOG_A" "[terminal] hello gemini os"
+check_has_in "$LOG_A" "[terminal] ls docs: 1 entries"
+check_has_in "$LOG_A" "-r--------    15 note.txt"
+check_has_in "$LOG_A" "[terminal] rmdir: docs: directory not empty"
+check_has_in "$LOG_A" "[terminal] Removed directory empty"
+check_has_in "$LOG_A" "[terminal] rm: missing.txt: not found"
+check_has_in "$LOG_A" "[terminal] cat: docs: is a directory"
+check_has_in "$LOG_A" "[terminal] Wrote 11 bytes to locked.txt"
+check_has_in "$LOG_A" "[terminal] Changed mode of locked.txt to 000"
+check_has_in "$LOG_A" "[terminal] cat: locked.txt: permission denied"
+check_has_in "$LOG_A" "[terminal] Wrote 9 bytes to tmp.txt"
+check_has_in "$LOG_A" "[terminal] Removed file tmp.txt"
+check_has_in "$LOG_A" "[terminal] Changed mode of locked.txt to 600"
+check_has_in "$LOG_A" "[terminal] secret data"
+check_has_in "$LOG_A" "[terminal] ls /: 2 entries"
+check_has_in "$LOG_A" "drwxr-xr-x    32 docs/"
+check_has_in "$LOG_A" "-rw-------    11 locked.txt"
+check_has_in "$LOG_A" "[terminal] GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free"
+check_has_in "$LOG_B" "GEMINI-OS:BOOT_OK version=${VERSION} arch=x86_64 mode=terminal"
+check_has_in "$LOG_B" "$EXPECT_FW"
+check_has_in "$LOG_B" "[terminal] GemFS v1: 2048 blocks (1024 KiB), 2026/2030 blocks free, 60/64 inodes free"
+check_has_in "$LOG_B" "[terminal] ls /: 2 entries"
+check_has_in "$LOG_B" "drwxr-xr-x    32 docs/"
+check_has_in "$LOG_B" "-rw-------    11 locked.txt"
+check_has_in "$LOG_B" "[terminal] ls docs: 1 entries"
+check_has_in "$LOG_B" "-r--------    15 note.txt"
+check_has_in "$LOG_B" "[terminal] hello gemini os"
+check_has_in "$LOG_B" "[terminal] secret data"
+check_has_in "$LOG_B" "[terminal] write: docs/note.txt: permission denied"
+check_has_in "$LOG_B" "[terminal] rmdir: docs: directory not empty"
+check_has_in "$LOG_B" "[terminal] Wrote 22 bytes to reboot.txt"
+check_has_in "$LOG_B" "[terminal] persisted after reboot"
+check_has_in "$LOG_B" "[terminal] GemFS v1: 2048 blocks (1024 KiB), 2025/2030 blocks free, 59/64 inodes free"
 check_has_not "GEMINI-OS:PANIC"
 check_has_not "GEMINI-OS:BOOT_FAIL"
 check_has_not "WARN:"
@@ -376,27 +587,40 @@ fi
 if [ "$clear_ok" -ne 1 ]; then
     echo "  FAIL  clear + fresh commands not observed within ${KEY_TIMEOUT}s"
 fi
+if [ "$fs_ok" -ne 1 ]; then
+    echo "  FAIL  filesystem commands not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$perm_ok" -ne 1 ]; then
+    echo "  FAIL  filesystem permissions not observed within ${KEY_TIMEOUT}s"
+fi
 if [ "$scroll_ok" -ne 1 ]; then
     echo "  FAIL  post-scroll command (ticks) not observed within ${KEY_TIMEOUT}s"
 fi
-if [ "$timed_out" -eq 1 ]; then
-    echo "==> TIMEOUT: no BOOT_OK marker within ${TIMEOUT}s"
+if [ "$persist_ok" -ne 1 ]; then
+    echo "  FAIL  persistence after restart not observed within ${KEY_TIMEOUT}s"
 fi
 
 echo
-echo "===== serial log ($LOG) ====="
-if [ -s "$LOG" ]; then
-    # Strip CR and ANSI escape sequences (OVMF writes its console to COM1).
-    tr -d '\r' < "$LOG" | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g'
+echo "===== serial log A ($LOG_A) ====="
+if [ -s "$LOG_A" ]; then
+    tr -d '\r' < "$LOG_A" | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g'
 else
     echo "(empty serial log)"
 fi
-echo "============================="
+echo "===== serial log B ($LOG_B) ====="
+if [ -s "$LOG_B" ]; then
+    tr -d '\r' < "$LOG_B" | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g'
+else
+    echo "(empty serial log)"
+fi
+echo "=================================="
 
-if [ "$failures" -ne 0 ] || [ "$boot_ok" -ne 1 ] || [ "$keyboard_ok" -ne 1 ] \
-    || [ "$edit_ok" -ne 1 ] || [ "$nav_ok" -ne 1 ] || [ "$commands_ok" -ne 1 ] \
-    || [ "$history_ok" -ne 1 ] || [ "$clear_ok" -ne 1 ] || [ "$scroll_ok" -ne 1 ]; then
-    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_ok=$boot_ok, keyboard_ok=$keyboard_ok, edit_ok=$edit_ok, nav_ok=$nav_ok, commands_ok=$commands_ok, history_ok=$history_ok, clear_ok=$clear_ok, scroll_ok=$scroll_ok, timed_out=$timed_out)"
+if [ "$failures" -ne 0 ] || [ "$boot_a_ok" -ne 1 ] || [ "$boot_b_ok" -ne 1 ] \
+    || [ "$keyboard_ok" -ne 1 ] || [ "$edit_ok" -ne 1 ] || [ "$nav_ok" -ne 1 ] \
+    || [ "$commands_ok" -ne 1 ] || [ "$history_ok" -ne 1 ] || [ "$clear_ok" -ne 1 ] \
+    || [ "$fs_ok" -ne 1 ] || [ "$perm_ok" -ne 1 ] || [ "$scroll_ok" -ne 1 ] \
+    || [ "$persist_ok" -ne 1 ]; then
+    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_a_ok=$boot_a_ok, boot_b_ok=$boot_b_ok, keyboard_ok=$keyboard_ok, edit_ok=$edit_ok, nav_ok=$nav_ok, commands_ok=$commands_ok, history_ok=$history_ok, clear_ok=$clear_ok, fs_ok=$fs_ok, perm_ok=$perm_ok, scroll_ok=$scroll_ok, persist_ok=$persist_ok)"
     exit 1
 fi
-echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal)"
+echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal + filesystem + persistence)"
