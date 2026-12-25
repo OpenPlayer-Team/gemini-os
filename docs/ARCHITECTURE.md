@@ -225,7 +225,7 @@ Formato di un inode (128 byte, little-endian): `used` (u8), `kind` (u8: 1 file, 
 
 Le voci seguenti sono **pianificate, non implementate**:
 
-- **0.6 Assistente AI**: servizio userspace separato dal kernel, provider Ollama e Google Gemini, selettore provider, streaming, cronologia; vedi [AI.md](AI.md).
+- **0.6 Assistente AI**: servizio userspace separato dal kernel, provider Ollama e Google Gemini, selettore provider, streaming, cronologia. Progettazione in [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md). Oggi mancano i prerequisiti: scheduler/processi/syscall/ELF loader, IPC, socket API per processi, TCP robusto, HTTP/1.1 streaming, JSON, TLS 1.3 con verifica certificati, CSPRNG, RTC e CA root store. **Nessun codice 0.6 è stato scritto.**
 - **0.7 Desktop**: interfaccia grafica moderna scura lime/viola con finestre, taskbar, terminale, file manager, impostazioni, monitor di sistema e AI Assistant; variante leggera per hardware limitato.
 - **0.8 ARMv6**: porting su Raspberry Pi 1 (ARM1176JZF-S), immagine microSD; vedi [RASPBERRY_PI_1.md](RASPBERRY_PI_1.md).
 - **0.9 Installer**: immagini per ISO, disco virtuale e microSD con checksum.

@@ -36,7 +36,7 @@ Cosa esiste oggi:
 
 Cosa **non** esiste ancora e quindi non va assunto:
 
-- Separazione kernel/userspace, protezione della memoria tra processi, NX/W^X, utenti multipli e permessi completi, firewall, cifratura dei segreti o del disco, aggiornamenti firmati, auditing.
+- Separazione kernel/userspace, protezione della memoria tra processi, NX/W^X, utenti multipli e permessi completi, firewall con stato o in uscita, TLS con verifica certificati, CSPRNG, orologio di calendario, archivio CA, cifratura dei segreti o del disco, aggiornamenti firmati, auditing.
 - Journaling, fsck, cache, coerenza dopo crash, backup: un disco GemFS corrotto si recupera solo riformattandolo.
 - Difese contro attacchi fisici o DMA, hardening del compilatore, stack canary, KASLR, mitigazioni speculative.
 - Supporto SMP: il codice assume una sola CPU.
@@ -54,18 +54,18 @@ Cosa **non** esiste ancora e quindi non va assunto:
 - Nessuna esecuzione automatica di comandi suggeriti dall'AI: solo testo; ogni eventuale esecuzione futura richiede conferma esplicita dell'utente, comando per comando.
 - TLS con verifica obbligatoria; la chiave Gemini viaggia nell'header `x-goog-api-key`, non nella URL.
 - Su Raspberry Pi 1: niente inferenza locale presunta; solo AI remota via rete.
-- Dettagli e configurazione prevista: [AI.md](AI.md).
+- Dettagli e configurazione prevista: [AI.md](AI.md). Progettazione 0.6 con prerequisiti mancanti, minacce e criteri di accettazione: [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md).
 
 ## Piano di sicurezza per i milestone successivi
 
 1. **Fatto in 0.2**: GDT/TSS proprie, IDT con gestori di fault, stack IST per double fault/NMI, PMM e page table proprie.
 2. **Fatto in 0.3**: terminale con soli comandi built-in del kernel, input filtrato a ASCII stampabile, limiti fissi per riga e cronologia.
 3. **Fatto in 0.4**: ATA PIO con limiti di polling, GemFS con validazione di superblocco/inode/puntatori/voci, limiti fissi di dimensione e nomi, permessi del proprietario, `format` esplicito con rifiuto senza `force`, `FLUSH CACHE` dopo le modifiche; nessun utente, journal o cifratura.
-4. **Prossimo**: W^X reale (NX sulle pagine heap e sui dati, NX globale via `EFER.NXE`), guard page per lo stack del kernel, validazione aggiuntiva di heap e page table; per il filesystem: journaling o copy-on-write, fsck, permessi completi con utenti, cifratura, mount con opzioni.
-5. **Userspace e privilegi**: processi in Ring 3, syscall con validazione rigorosa di puntatori e lunghezze, capability-based IPC, supervisore di servizi.
-6. **Segreti**: servizio dedicato con archivio cifrato (passphrase utente), accesso mediato e audit; mai visibili al kernel in chiaro né agli altri processi.
+4. **Prossimo (prerequisito 0.6)**: W^X reale (NX sulle pagine heap e sui dati, NX globale via `EFER.NXE`), guard page per lo stack del kernel, validazione aggiuntiva di heap e page table; per il filesystem: journaling o copy-on-write, fsck, permessi completi con utenti, cifratura, mount con opzioni.
+5. **Prossimo (prerequisito 0.6)**: processi in Ring 3, syscall con validazione rigorosa di puntatori e lunghezze, capability-based IPC, supervisore di servizi; rete per processi solo tramite socket API con handle e limiti, nessun accesso diretto a NIC/DMA.
+6. **Prossimo (prerequisito 0.6)**: TLS 1.3 con verifica obbligatoria di catena, hostname e validità; CSPRNG; orologio UTC da RTC (non autenticato, rischio dichiarato); bundle CA incluso con provenienza e checksum; nessuna modalità insicura. Segreti: in 0.6 solo memoria del servizio (input senza eco o canale del supervisore), zeroize, redazione; archivio cifrato con passphrase rimandato finché crypto e filesystem non sono maturi.
 7. **Fatto in parte in 0.5**: stack IPv4 con validazione dei pacchetti e limiti fissi, firewall a regole solo in ingresso sulla porta TCP 8080, default allow, nessuna autenticazione. **Da fare**: firewall con stato e in uscita, regole per indirizzo, servizio spento di default, TLS con verifica certificati, IPv6/frammentazione sicura, rate limit; spostare rete e servizi in userspace quando esisteranno processi e syscall (0.6+).
-8. **AI**: consenso registrato, conferma esplicita per comandi, redazione dei segreti, timeout e limiti di risposta, nessun eseguibile suggerito lanciato in automatico.
+8. **AI (progettazione fatta, implementazione non iniziata)**: consenso registrato, conferma esplicita per comandi, redazione dei segreti, timeout e limiti di risposta, nessun eseguibile suggerito lanciato in automatico; dipende dai punti 4, 5, 6 e 7.
 9. **Boot**: verifica hash di configurazione e kernel (Limine supporta hash blake2b nei path), documento di minacce aggiornato, test di sicurezza in CI.
 
 ## Segnalazioni

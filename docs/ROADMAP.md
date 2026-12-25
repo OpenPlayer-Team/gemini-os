@@ -9,11 +9,16 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 | **0.3** | Terminale e input (terminale interattivo, driver tastiera, modalità terminale) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
 | **0.4** | Filesystem e storage (driver disco, filesystem, permessi, test) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
 | **0.5** | Networking e servizi (stack TCP/IP, configurazione, servizi, firewall) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox, NIC reale e hardware reale **non verificati** |
-| **0.6** | Assistente AI: servizio userspace separato, Ollama e Gemini, provider selector, streaming, cronologia, segreti protetti | Pianificato — solo progetto in [AI.md](AI.md) |
+| **0.6** | Assistente AI: servizio userspace separato, Ollama e Gemini, provider selector, streaming, cronologia, segreti protetti | **Progettazione fatta** ([AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md)); implementazione **non iniziata** — mancano processi/syscall, rete per processi e TLS con verifica certificati |
 | **0.7** | Desktop grafico moderno: tema scuro, lime/viola, finestre, taskbar, terminale, file manager, impostazioni, monitor di sistema, AI Assistant; UI leggera per hardware limitato | Pianificato — non implementato |
 | **0.8** | Porting ARMv6 Raspberry Pi 1 Model B/B+: kernel ARM1176JZF-S/ARMv6ZK, immagine microSD `.img`, test | Pianificato — solo analisi in [RASPBERRY_PI_1.md](RASPBERRY_PI_1.md) |
 | **0.9** | Installer e immagini distribuite (ISO, disco virtuale, microSD) con checksum | Pianificato — non implementato |
 | **1.0** | Release stabile solo dopo tutti i test previsti | Non raggiunto |
+
+## Dettaglio 0.6 (progettazione, non implementato)
+
+- Progettazione completa in [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md): architettura, prerequisiti reali mancanti, fasi 0.6-A (piattaforma), 0.6-B (servizio), 0.6-C (verifica), criteri di accettazione, rischi e limiti dichiarati. **Nessun codice 0.6 scritto**: niente `services/ai-service/`, niente crate TLS, niente syscall, niente scheduler.
+- Prerequisiti mancanti in 0.5.0: processi Ring 3, scheduler, memoria per processo, ELF loader, syscall con validazione di puntatori, IPC/capability con supervisore, socket API per processi, TCP con ritrasmissione/congestione/più connessioni, client HTTP/1.1 con chunked e streaming, JSON parser, TLS 1.3 con verifica certificati, CSPRNG, RTC UTC, archivio root CA, input segreto senza eco, test con CA e server mock. GemFS v1 (file 4 KiB) basta solo per configurazione minima e cronologia ridotta; la cronologia completa richiede GemFS v2.
 
 ## Dettaglio 0.5.0 (fatto)
 
@@ -61,12 +66,17 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 - Test automatico QEMU con timeout e log seriale: BIOS e UEFI superati.
 - CI, documentazione e modulo AI/Raspberry Pi solo come progetto (nessuna implementazione finta).
 
-## Prossima attività (0.6)
+## Prossima attività (0.6, implementazione)
 
-1. Progettare e implementare il servizio AI userspace separato dal kernel (`services/ai-service/`), con provider Ollama e Google Gemini: client HTTP nel servizio (TLS per Gemini, sempre con verifica certificati), selettore provider, streaming, cronologia.
-2. Rendere utilizzabile lo stack di rete 0.5 dal servizio (oggi è solo nel kernel, senza userspace né syscall): definire con il scheduler/syscall il percorso di rete per i processi.
-3. Segreti: nessuna chiave hardcoded; chiave `GEMINI_API_KEY` da ambiente o archivio protetto, redazione nei log, consenso remoto esplicito, nessun fallback silenzioso.
-4. Test con server mock HTTP/HTTPS (senza segreti in CI) e, fuori CI, con Ollama reale su rete locale; aggiornare test, compatibilità, architettura, sicurezza e CHANGELOG. VirtualBox, hardware reale e Pi 1 restano non verificati.
+Ordine obbligato (criterio di ingresso della fase successiva: test QEMU BIOS/UEFI verdi e documentati):
+
+1. **0.6-A1 Processi e syscall**: scheduler preemptivo, processi Ring 3 con PML4 proprio, ELF64 loader, GDT utente, `TSS.rsp0`, NX/W^X, vector syscall con validazione di puntatori; test di isolamento e fault in Ring 3.
+2. **0.6-A2 IPC e supervisore**: canali con handle/capability, avvio di `ai-service` come ELF separato, attesa bloccante.
+3. **0.6-A3 Rete per processi**: socket API (connect/send/recv/close) sopra lo stack kernel, TCP con più connessioni, MSS, ritrasmissione, congestione minima, buffer 16 KiB, DNS resolve; test con server locale via `10.0.2.2`.
+4. **0.6-A4 TLS e fondamenta**: RTC CMOS, CSPRNG, bundle CA, crate TLS 1.3 con verifica catena/hostname/scadenza (candidato `embedded-tls` + `rustls-webpki`, da confermare con spike; alternativa `rustls` no_std quando pronto); test con CA di test e certificati negativi.
+5. **0.6-A5 HTTP/1.1 e JSON**: client con chunked, streaming SSE/NDJSON, timeout, limiti; parser JSON; configurazione minima in GemFS.
+6. **0.6-B Servizio AI**: `services/ai-service/` con selettore provider, Ollama, Gemini, streaming, cronologia con limiti dichiarati, consenso, segreti in memoria e redazione.
+7. **0.6-C Verifica**: mock Ollama HTTP e mock Gemini HTTPS in CI; Ollama reale su rete locale fuori CI; Gemini reale solo manuale con chiave utente; aggiornare test, compatibilità, architettura, sicurezza, CHANGELOG. VirtualBox, hardware reale e Pi 1 restano non verificati.
 
 ## Criteri di uscita per ogni milestone
 

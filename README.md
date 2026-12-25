@@ -38,7 +38,7 @@
 - Layout tastiera diverso da US e tastiere USB HID
 - Utenti diversi da root e permessi completi: GemFS applica solo i bit del proprietario (uid 0)
 - Dischi oltre il primary master, LBA48, DMA, IRQ14 e ATAPI/CD-ROM
-- Assistente AI Ollama/Gemini: solo progettazione in [docs/AI.md](docs/AI.md) (0.6)
+- Assistente AI Ollama/Gemini: solo progettazione in [docs/AI.md](docs/AI.md) e [docs/AI_SERVICE_DESIGN.md](docs/AI_SERVICE_DESIGN.md) (0.6); mancano processi/syscall, percorso di rete per i processi e TLS con verifica certificati
 - Desktop grafico, finestre, taskbar, file manager, impostazioni (0.7)
 - Porting ARMv6 / Raspberry Pi 1: solo note in [docs/RASPBERRY_PI_1.md](docs/RASPBERRY_PI_1.md) (0.8); **nessuna immagine ARM è stata prodotta**
 - Installer e immagini disco distribuite (0.9): lo script `make-disk.sh` crea solo un'immagine raw vuota da 1 MiB per QEMU
@@ -123,7 +123,7 @@ Il kernel 0.5.0 è un prototipo sperimentale: gira tutto in Ring 0, single-core,
 - [Build e QEMU](docs/BUILD.md) — toolchain, build locale, esecuzione con rete e disco, verifica artefatti
 - [VirtualBox](docs/VIRTUALBOX.md) — configurazione della VM (stato: non verificata)
 - [Raspberry Pi 1 / ARMv6](docs/RASPBERRY_PI_1.md) — analisi hardware/firmware e progetto (non implementato)
-- [Assistente AI](docs/AI.md) — progettazione Ollama/Gemini e gestione segreti (non implementato in 0.5)
+- [Assistente AI](docs/AI.md) — requisiti Ollama/Gemini; [progettazione del servizio e prerequisiti 0.6](docs/AI_SERVICE_DESIGN.md) (non implementato in 0.5)
 - [Sicurezza](docs/SECURITY.md) — limiti attuali e piano
 - [Roadmap](docs/ROADMAP.md) — milestone 0.1 → 1.0
 - [Matrice di compatibilità](docs/COMPATIBILITY.md) — cosa è verificato e cosa no

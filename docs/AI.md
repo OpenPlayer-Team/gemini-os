@@ -1,6 +1,6 @@
 # Assistente AI (Ollama e Google Gemini)
 
-> **Stato: PROGETTAZIONE, NON IMPLEMENTATO in 0.5.0.** Il servizio `services/ai-service/` non esiste ancora e sarà introdotto nel milestone 0.6. Questo documento fissa requisiti, interfacce previste e politiche di sicurezza. In 0.5.0 il kernel non ha userspace e non contiene alcun client AI, alcuna API key e alcuna cronologia. La 0.5 aggiunge uno stack IPv4 e un servizio HTTP in chiaro dentro il kernel (nessun TLS, nessun userspace): il servizio AI del 0.6 avrà bisogno di TLS per Gemini (oggi assente) e di un percorso di rete per i processi (oggi assente). Il filesystem locale minimale (GemFS, file fino a 4096 byte) potrà ospitare configurazione e cronologia, ma senza cifratura e con soli permessi del proprietario: non è adatto a segreti.
+> **Stato: PROGETTAZIONE, NON IMPLEMENTATO in 0.5.0.** Il servizio `services/ai-service/` non esiste ancora e sarà introdotto nel milestone 0.6. Questo documento fissa requisiti, interfacce previste e politiche di sicurezza. La progettazione di dettaglio, i prerequisiti reali mancanti (processi userspace, percorso di rete per i processi, TLS con verifica certificati, CSPRNG, RTC, CA root store) e i criteri di accettazione sono in [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md). In 0.5.0 il kernel non ha userspace e non contiene alcun client AI, alcuna API key e alcuna cronologia. La 0.5 aggiunge uno stack IPv4 e un servizio HTTP in chiaro dentro il kernel (nessun TLS, nessun userspace): il servizio AI del 0.6 avrà bisogno di TLS per Gemini (oggi assente) e di un percorso di rete per i processi (oggi assente). Il filesystem locale minimale (GemFS, file fino a 4096 byte) potrà ospitare configurazione e cronologia, ma senza cifratura e con soli permessi del proprietario: non è adatto a segreti.
 
 ## Architettura prevista
 
@@ -75,6 +75,10 @@ Segreti (solo per il servizio, mai in questo repository né nella ISO):
 ## Raspberry Pi 1 e hardware limitato
 
 Su Raspberry Pi 1 (ARMv6, 512 MB) l'inferenza locale non è realistica e **non va presunta**: il servizio AI, se e quando disponibile, usa esclusivamente provider remoti via rete (Ollama su un'altra macchina o Gemini), con le stesse regole di consenso e timeout. In assenza di rete o di configurazione, l'app mostra "AI non configurata" e non finge risposte.
+
+## Stato dei prerequisiti (0.5.0)
+
+La 0.5.0 non contiene processi userspace, syscall, scheduler, socket per processi, TLS, CSPRNG, orologio RTC o archivio CA. Il servizio AI non può girare in 0.5.0. Il 0.6 è diviso in tre fasi: **0.6-A** prerequisiti di piattaforma (processi, IPC, rete per processi, TLS, HTTP/1.1, JSON), **0.6-B** servizio AI userspace, **0.6-C** verifica con server mock e, fuori CI, provider reali. Dettagli in [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md).
 
 ## Piano di test (0.6)
 

@@ -4,8 +4,14 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 
 ## [Unreleased]
 
+### Added
+- Progettazione 0.6 in `docs/AI_SERVICE_DESIGN.md`: servizio AI userspace separato con Ollama e Google Gemini, percorso di rete per i processi (socket API, TCP robusto), TLS 1.3 con verifica certificati (CSPRNG, RTC, bundle CA), HTTP/1.1 streaming, JSON, cronologia, segreti, fasi 0.6-A/0.6-B/0.6-C e criteri di accettazione. **Solo progettazione**: nessun codice 0.6, nessuna dipendenza TLS, nessun servizio.
+
+### Changed
+- Aggiornati AI.md, ROADMAP.md, ARCHITECTURE.md, COMPATIBILITY.md, SECURITY.md e README IT/EN con i prerequisiti mancanti per il 0.6 e i link alla progettazione.
+
 ### Planned
-- 0.6: servizio AI userspace per Ollama e Google Gemini
+- 0.6: servizio AI userspace per Ollama e Google Gemini (progettazione fatta; implementazione non iniziata)
 - 0.7: desktop grafico
 - 0.8: port ARMv6 Raspberry Pi 1
 - 0.9: installer e immagini distribuite
