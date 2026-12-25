@@ -11,11 +11,16 @@ permissions:
 
 jobs:
   kernel:
-    name: Format and build x86_64 kernel
+    name: Build, package and boot-test x86_64
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make xorriso mtools qemu-system-x86
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -36,10 +41,34 @@ jobs:
         run: |
           file target/x86_64-unknown-none/release/gemini-os-kernel
           readelf -h target/x86_64-unknown-none/release/gemini-os-kernel
+          readelf -l target/x86_64-unknown-none/release/gemini-os-kernel
 
-      - name: Upload kernel ELF
+      - name: Build hybrid BIOS/UEFI ISO
+        run: ./scripts/build-iso.sh
+
+      - name: Boot-test ISO in QEMU (BIOS)
+        timeout-minutes: 2
+        run: |
+          set +e
+          timeout 25s qemu-system-x86_64 \
+            -machine q35 -m 256M \
+            -cdrom build/gemini-os-x86_64.iso -boot d \
+            -display none -serial stdio -monitor none \
+            -no-reboot -no-shutdown > qemu-serial.log 2>&1
+          status=$?
+          set -e
+          cat qemu-serial.log
+          if ! grep -q "Rust bare-metal kernel entry reached" qemu-serial.log; then
+            echo "Kernel entry marker not found in QEMU serial output (qemu exit: $status)." >&2
+            exit 1
+          fi
+
+      - name: Upload boot artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: gemini-os-kernel-x86_64
-          path: target/x86_64-unknown-none/release/gemini-os-kernel
+          name: gemini-os-x86_64-boot
+          path: |
+            build/gemini-os-x86_64.iso
+            target/x86_64-unknown-none/release/gemini-os-kernel
+            qemu-serial.log
           if-no-files-found: error

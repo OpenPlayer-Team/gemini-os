@@ -3,8 +3,25 @@
 
 use core::arch::asm;
 use core::panic::PanicInfo;
+use core::ptr;
 
 const COM1: u16 = 0x3F8;
+
+// Limine request delimiters + base revision 3.
+// The bootloader changes element 6 to zero when it supports this revision.
+#[used]
+#[unsafe(link_section = ".data.limine_requests")]
+static mut LIMINE_REQUESTS: [u64; 9] = [
+    0xf6b8f4b39de7d1ae,
+    0xfab91a6940fcb9cf,
+    0x785c6ed015d3e316,
+    0x181e920a7852b9d9,
+    0xf9562b2d5c95a6c8,
+    0x6a7b384944536bdc,
+    3,
+    0xadc0e0531bb10d03,
+    0x9572709f31764c62,
+];
 
 #[inline]
 unsafe fn outb(port: u16, value: u8) {
@@ -67,24 +84,34 @@ fn serial_write(message: &str) {
     }
 }
 
+fn halt() -> ! {
+    loop {
+        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     serial_init();
     serial_write("\nGEMINI-OS 0.1.0\n");
-    serial_write("Rust bare-metal kernel entry reached.\n");
-    serial_write("Milestone 0.1: early serial console ready.\n");
-    serial_write("System halted safely; more subsystems are not implemented yet.\n");
 
-    loop {
-        // The kernel has no scheduler or interrupt setup in milestone 0.1.
-        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+    let base_revision_supported =
+        unsafe { ptr::read_volatile(ptr::addr_of!(LIMINE_REQUESTS[6])) == 0 };
+
+    if !base_revision_supported {
+        serial_write("ERROR: Limine base revision 3 is not supported.\n");
+        halt();
     }
+
+    serial_write("Limine protocol base revision 3 accepted.\n");
+    serial_write("Rust bare-metal kernel entry reached.\n");
+    serial_write("Milestone 0.2: boot protocol handshake ready.\n");
+    serial_write("Kernel halted safely; memory and devices are next.\n");
+    halt();
 }
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     serial_write("\nKERNEL PANIC\n");
-    loop {
-        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
-    }
+    halt();
 }

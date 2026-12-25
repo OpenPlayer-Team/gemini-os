@@ -1,8 +1,7 @@
 /target/
 /build/
-/dist/
-*.iso
-*.img
 *.elf
 *.bin
-.DS_Store
+*.iso
+*.img
+*.log

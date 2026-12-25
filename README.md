@@ -5,29 +5,23 @@ The long-term goal is a modular bare-metal kernel, a lightweight desktop and
 terminal environment, and an AI assistant that can connect to remote Ollama or
 Google Gemini services.
 
-> **Current status: milestone 0.1 — early x86_64 kernel foundation.**
-> This is not yet a complete operating system. A successful compilation does not
-> prove that the kernel boots; QEMU and VirtualBox boot validation are tracked
-> separately in the roadmap and CI.
+> **Current status: milestone 0.2 — x86_64 boot protocol and ISO pipeline.**
+> The project is still an early kernel, not yet a complete operating system.
+> CI now builds a hybrid BIOS/UEFI ISO and attempts a QEMU serial boot test.
 
 ## Current implementation
 
 - Rust `no_std` / `no_main` x86_64 kernel entry point.
-- Dedicated linker script and `x86_64-unknown-none` target configuration.
+- Dedicated higher-half linker script with explicit ELF load segments.
 - Early COM1 serial diagnostics and a panic marker.
-- Initial Limine boot menu configuration.
-- GitHub Actions formatting, compile checks, release build and ELF inspection.
+- Limine boot protocol request delimiters and base revision 3 validation.
+- Pinned Limine v12.12.0 binary distribution, verified by SHA-256 during ISO build.
+- Hybrid BIOS/UEFI x86_64 ISO assembly.
+- GitHub Actions formatting, compile checks, ELF inspection, ISO build and QEMU boot test.
 
-## Requirements
+## Build the kernel
 
-- Rust stable toolchain and rustfmt.
-- The Rust target `x86_64-unknown-none`.
-- `rust-lld` supplied by the Rust toolchain.
-- `file` and `readelf` for inspecting the resulting ELF (CI only).
-
-## Build
-
-On Linux, macOS or Windows with a compatible Rust environment:
+Requirements: Rust stable, rustfmt, the `x86_64-unknown-none` target and rust-lld.
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -36,24 +30,32 @@ cargo check --target x86_64-unknown-none
 cargo build --release --target x86_64-unknown-none
 ```
 
-Or run:
+## Build the bootable ISO
+
+On Ubuntu/Debian install the system tools:
 
 ```sh
-./scripts/build-kernel.sh
+sudo apt-get install make xorriso mtools
 ```
 
-The kernel ELF is written to:
+Then run:
+
+```sh
+./scripts/build-iso.sh
+```
+
+The script downloads the pinned Limine v12.12.0 binary release, verifies its
+SHA-256 digest, assembles the hybrid BIOS/UEFI image and writes:
 
 ```
-target/x86_64-unknown-none/release/gemini-os-kernel
+build/gemini-os-x86_64.iso
 ```
 
-## Boot status
+## Validation
 
-The repository includes an initial Limine configuration at
-`boot/limine/limine.conf`. The pinned Limine binary distribution, ISO assembly,
-and automated QEMU boot test are not yet part of this milestone. Do not treat
-the ELF artifact as a bootable ISO.
+GitHub Actions runs QEMU in headless mode and checks for the kernel's serial
+entry marker. A successful CI run is evidence of a QEMU BIOS boot only; UEFI
+and VirtualBox must be validated separately. Real hardware is not yet validated.
 
 ## Architecture principles
 
@@ -71,8 +73,4 @@ official Google Gemini API. Provider selection will include Ollama, Gemini and
 automatic mode. API keys will be stored and handled outside the kernel and
 excluded from source control, build artifacts and logs.
 
-## Development
-
-See [docs/ROADMAP.md](docs/ROADMAP.md) for milestones and validation status.
-Changes must distinguish source implementation, successful compilation, emulator
-boot, and real-hardware validation.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for implementation and validation status.
