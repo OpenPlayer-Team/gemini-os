@@ -9,3 +9,9 @@ use crate::proc;
 pub fn valid_current(ptr: u64, len: u64) -> bool {
     paging::user_range_mapped(proc::current_pml4(), ptr, len)
 }
+
+/// True when `[ptr, ptr + len)` is entirely mapped as user-writable in the
+/// current process address space.
+pub fn writable_current(ptr: u64, len: u64) -> bool {
+    paging::user_range_writable(proc::current_pml4(), ptr, len)
+}

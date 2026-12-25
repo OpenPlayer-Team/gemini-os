@@ -4,6 +4,7 @@ members = [
     "crates/gemini-abi",
     "crates/gemini-alloc",
     "crates/gemini-fs",
+    "crates/gemini-ipc",
     "crates/gemini-memory",
     "crates/gemini-net",
     "crates/gemini-shell",

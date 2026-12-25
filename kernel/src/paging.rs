@@ -323,6 +323,16 @@ pub fn destroy_user_address_space(pml4_phys: u64) {
 /// True when every byte in `[ptr, ptr + len)` is mapped as user-accessible
 /// (present + U/S at every level) in `pml4_phys`.
 pub fn user_range_mapped(pml4_phys: u64, ptr: u64, len: u64) -> bool {
+    user_range_checked(pml4_phys, ptr, len, 0)
+}
+
+/// True when every byte in `[ptr, ptr + len)` is mapped user-writable
+/// (present + U/S at every level, writable at the leaf) in `pml4_phys`.
+pub fn user_range_writable(pml4_phys: u64, ptr: u64, len: u64) -> bool {
+    user_range_checked(pml4_phys, ptr, len, FLAG_WRITABLE)
+}
+
+fn user_range_checked(pml4_phys: u64, ptr: u64, len: u64, leaf_extra: u64) -> bool {
     if len == 0 {
         return true;
     }
@@ -337,11 +347,12 @@ pub fn user_range_mapped(pml4_phys: u64, ptr: u64, len: u64) -> bool {
     };
     let mut page = ptr & !(PAGE_SIZE - 1);
     let last = (end - 1) & !(PAGE_SIZE - 1);
+    let need = FLAG_PRESENT | FLAG_USER;
+    let leaf_need = need | leaf_extra;
     loop {
         // SAFETY: pml4 is a valid PML4 frame; every table pointer is derived
         // from present entries and checked against the HHDM mapping.
         unsafe {
-            let need = FLAG_PRESENT | FLAG_USER;
             let pml4e = *pml4.cast::<u64>().add(pml4_index(page));
             if pml4e & need != need {
                 return false;
@@ -364,7 +375,7 @@ pub fn user_range_mapped(pml4_phys: u64, ptr: u64, len: u64) -> bool {
                 return false;
             };
             let pte = *pt.cast::<u64>().add(pt_index(page));
-            if pte & need != need {
+            if pte & leaf_need != leaf_need {
                 return false;
             }
         }

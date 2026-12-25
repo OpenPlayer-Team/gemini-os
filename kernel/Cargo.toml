@@ -21,6 +21,7 @@ gemini-ata = { path = "../drivers/ata-pio" }
 gemini-e1000 = { path = "../drivers/e1000" }
 gemini-framebuffer = { path = "../drivers/framebuffer" }
 gemini-fs = { path = "../crates/gemini-fs" }
+gemini-ipc = { path = "../crates/gemini-ipc" }
 gemini-keyboard = { path = "../drivers/keyboard-ps2" }
 gemini-memory = { path = "../crates/gemini-memory" }
 gemini-net = { path = "../crates/gemini-net" }
