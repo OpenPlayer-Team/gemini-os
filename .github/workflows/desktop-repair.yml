@@ -1,0 +1,79 @@
+name: Repair desktop formatting and validate
+
+on:
+  push:
+    branches:
+      - desktop/m0.7-shell
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-repair-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  format-and-validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
+
+      - name: Format Rust sources
+        run: cargo +1.101.0 fmt --all
+
+      - name: Commit formatting correction
+        run: |
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- '*.rs'
+            git commit -m "style(desktop): apply pinned rustfmt formatting"
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
+
+      - name: Install QEMU and ISO tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl xorriso qemu-system-x86 ovmf
+
+      - name: Check formatting
+        run: cargo +1.101.0 fmt --all -- --check
+
+      - name: Clippy host crates
+        run: cargo +1.101.0 clippy --workspace --exclude gemini-kernel --all-targets --locked -- -D warnings
+
+      - name: Clippy kernel
+        run: cargo +1.101.0 clippy -p gemini-kernel --target x86_64-unknown-none --locked -- -D warnings
+
+      - name: Host unit tests
+        run: cargo +1.101.0 test --workspace --exclude gemini-kernel --locked
+
+      - name: Build ISO
+        run: ./scripts/build-iso.sh
+
+      - name: QEMU BIOS boot test
+        run: ./tests/boot_qemu.sh
+
+      - name: QEMU UEFI boot test
+        run: ./tests/boot_qemu.sh uefi
+
+      - name: Upload ISO and logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-os-desktop-repair-validation
+          path: |
+            build/*.iso
+            build/*.sha256
+            build/*.manifest.txt
+            build/logs/*.log
+          if-no-files-found: error
+          retention-days: 7

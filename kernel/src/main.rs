@@ -21,6 +21,7 @@ mod bootlog;
 mod bootui;
 mod console;
 mod console_fb;
+mod desktop;
 mod disk;
 mod fs;
 mod heap;
@@ -414,6 +415,22 @@ pub extern "C" fn _start() -> ! {
     log.ok(format_args!(
         "Kernel: GEMINI-OS {VERSION} x86_64, interrupts active"
     ));
+
+    // Limine exposes both operating modes. Press T in the desktop to return.
+    if limine::cmdline()
+        .unwrap_or("")
+        .contains("gemini.mode=desktop")
+    {
+        if let Some(fb) = framebuffer() {
+            console::println_fmt(format_args!("GEMINI-OS:DESKTOP_START version={VERSION}"));
+            desktop::run(fb);
+            console::println_fmt(format_args!("GEMINI-OS:DESKTOP_EXIT target=terminal"));
+        } else {
+            console::println_fmt(format_args!(
+                "GEMINI-OS:DESKTOP_UNAVAILABLE reason=no_framebuffer"
+            ));
+        }
+    }
 
     console_fb::print_line("Type 'help' for commands. Line editing and history are active.");
     console_fb::prompt();
