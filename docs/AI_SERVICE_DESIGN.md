@@ -1,6 +1,6 @@
 # Progettazione del servizio AI userspace (milestone 0.6)
 
-> **Stato: IMPLEMENTAZIONE IN CORSO — 0.6-A1 fatto.** Base verificata: GEMINI-OS **0.5.0** (112 test host, 126 controlli QEMU BIOS/UEFI) più **0.6-A1** (processi Ring 3, scheduler, ELF loader, syscall `exit`/`write`/`getpid`/`yield`; 132 controlli QEMU BIOS/UEFI). `services/ai-service/`, il crate TLS, IPC, socket API, HTTP/1.1, JSON e RTC/CSPRNG **non esistono ancora**: restano da fare nelle fasi 0.6-A2..A5 e 0.6-B. Il documento dice cosa manca, in che ordine va costruito e come si verifica.
+> **Stato: IMPLEMENTAZIONE IN CORSO — 0.6-A1 e 0.6-A2 fatti.** Base verificata: GEMINI-OS **0.5.0** (112 test host, 126 controlli QEMU BIOS/UEFI), **0.6-A1** (processi Ring 3, scheduler, ELF loader, syscall) e **0.6-A2** (canali IPC, handle, capability, supervisore kernel, attesa bloccante e timeout; 119 test host, 139 controlli QEMU BIOS/UEFI). `services/ai-service/`, il crate TLS, socket API, HTTP/1.1, JSON e RTC/CSPRNG **non esistono ancora**: restano da fare nelle fasi 0.6-A3..A5 e 0.6-B. Il documento dice cosa manca, in che ordine va costruito e come si verifica.
 
 Documenti collegati: [AI.md](AI.md) (requisiti e configurazione prevista), [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [ROADMAP.md](ROADMAP.md), [COMPATIBILITY.md](COMPATIBILITY.md), [TESTING.md](TESTING.md).
 
@@ -39,7 +39,7 @@ Il servizio offre: selettore provider deterministico, chat con streaming, cronol
 |---|---|---|---|
 | P1 | Scheduler e processi Ring 3, memoria per processo, ELF loader | **Fatto in 0.6-A1** | **Sì** |
 | P2 | Syscall ABI con validazione di puntatori e lunghezze | **Parziale in 0.6-A1**: `exit`, `write`, `getpid`, `yield`; mancano IPC, socket, file | **Sì** |
-| P3 | IPC tra processi (canali con handle/capability) e supervisore minimo | Mancante | **Sì** |
+| P3 | IPC tra processi (canali con handle/capability) e supervisore minimo | **Fatto in 0.6-A2** (canali, handle, capacità, attesa bloccante, supervisore kernel; self-test IPC) | **Sì** |
 | P4 | Socket API per processi e TCP adatto a WAN (più connessioni, ritrasmissione, flusso) | Mancante / parziale | **Sì** |
 | P5 | Client HTTP/1.1 con chunked, streaming, timeout e limiti | Mancante | **Sì** |
 | P6 | Parser e serializer JSON `no_std` con limiti | Mancante | **Sì** |
@@ -171,7 +171,7 @@ Ring 0 (kernel)
 
 ## 8. Verifica e test (fase 0.6-C)
 
-0.6-A1 è stato eseguito e documentato in [TESTING.md](TESTING.md) (132 controlli QEMU BIOS/UEFI, fault in Ring 3 isolato al processo). Le fasi 0.6-A2..A5 e 0.6-B non hanno ancora test: ogni fase deve aggiungere test reali e log a [TESTING.md](TESTING.md) prima di dichiararsi fatta.
+0.6-A1 e 0.6-A2 sono stati eseguiti e documentati in [TESTING.md](TESTING.md) (139 controlli QEMU BIOS/UEFI, fault in Ring 3 isolato al processo, IPC bloccante con timeout). Le fasi 0.6-A3..A5 e 0.6-B non hanno ancora test: ogni fase deve aggiungere test reali e log a [TESTING.md](TESTING.md) prima di dichiararsi fatta.
 
 ### 8.1 Test host (senza QEMU, senza segreti)
 

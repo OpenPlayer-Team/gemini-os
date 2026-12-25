@@ -6,6 +6,9 @@
 //!   exit with code 42.
 //! - mode 1: deliberately read a kernel address; the kernel must kill only
 //!   this process (no kernel panic).
+//! - mode 2 (IPC service, started by the supervisor): blocks on handle 1,
+//!   expects `ping`, replies `pong`, checks an `ipc_wait` timeout and exits
+//!   with code 43.
 
 #![no_std]
 #![no_main]
@@ -47,6 +50,30 @@ fn write_line(text: &[u8]) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn user_main(mode: u64) -> i64 {
+    if mode == 2 {
+        let mut buffer = [0u8; 64];
+        // SAFETY: valid writable buffer in user memory, handle 1 granted by
+        // the supervisor with CAP_IPC.
+        let received = unsafe { gemini_abi::ipc_recv(1, buffer.as_mut_ptr(), buffer.len() as u64) };
+        if received != 4 || buffer[..4] != b"ping"[..] {
+            write_line(b"ipc-selftest: bad ping\n");
+            return 96;
+        }
+        write_line(b"ipc-selftest: received ping\n");
+        // SAFETY: `pong` is a valid static buffer.
+        let sent = unsafe { gemini_abi::ipc_send(1, b"pong".as_ptr(), 4) };
+        if sent != 4 {
+            write_line(b"ipc-selftest: send pong failed\n");
+            return 95;
+        }
+        let waited = gemini_abi::ipc_wait(1, 30);
+        if waited != 0 {
+            write_line(b"ipc-selftest: expected wait timeout\n");
+            return 94;
+        }
+        write_line(b"ipc-selftest: wait timeout ok\n");
+        return 43;
+    }
     if mode == 1 {
         // Read from the kernel higher half (supervisor-only pages). This must
         // raise a page fault that kills this process, not the kernel.

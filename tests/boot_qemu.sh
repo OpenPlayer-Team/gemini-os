@@ -646,6 +646,13 @@ check_has_in "$LOG_A" "[user] user-selftest: hello from ring 3"
 check_has_in "$LOG_A" "User: pid 1 exited with code 42"
 check_has_in "$LOG_A" "User: pid 2 killed by CPU exception vector=14 error=0x5"
 check_has_not "user-selftest: FAIL isolation read returned"
+check_has_in "$LOG_A" "Supervisor: ipc selftest pid 3 started, caps console+ipc, handle 1"
+check_has_in "$LOG_A" "IPC: sent 4 bytes \"ping\" to blocked pid 3"
+check_has_in "$LOG_A" "[user] ipc-selftest: received ping"
+check_has_in "$LOG_A" "IPC: pid 3 replied \"pong\" (4 bytes)"
+check_has_in "$LOG_A" "[user] ipc-selftest: wait timeout ok"
+check_has_in "$LOG_A" "User: pid 3 exited with code 43"
+check_has_not "ipc-selftest: bad ping"
 check_has_in "$LOG_A" "Terminal: line editor ready (max 69 chars, history 16 entries)"
 check_has_in "$LOG_A" "Kernel: GEMINI-OS ${VERSION} x86_64, interrupts active"
 check_has_in "$LOG_A" 'Console input: "gemini"'
@@ -816,4 +823,4 @@ if [ "$failures" -ne 0 ] || [ "$boot_a_ok" -ne 1 ] || [ "$boot_b_ok" -ne 1 ] \
     echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_a_ok=$boot_a_ok, boot_b_ok=$boot_b_ok, keyboard_ok=$keyboard_ok, edit_ok=$edit_ok, nav_ok=$nav_ok, commands_ok=$commands_ok, history_ok=$history_ok, clear_ok=$clear_ok, fs_ok=$fs_ok, perm_ok=$perm_ok, scroll_ok=$scroll_ok, persist_ok=$persist_ok, net_ok=$net_ok, firewall_ok=$firewall_ok, dhcp_static_ok=$dhcp_static_ok, net_b_ok=$net_b_ok, service_ok=$service_ok, blocked_ok=$blocked_ok, allowed_ok=$allowed_ok, restored_ok=$restored_ok)"
     exit 1
 fi
-echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace)"
+echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace + ipc)"

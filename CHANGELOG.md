@@ -5,6 +5,7 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 ## [Unreleased]
 
 ### Added
+- **0.6-A2 — IPC, capability e supervisore**: nuovo crate `gemini-ipc` (ring buffer limitato da 8 KiB con messaggi incorniciati, 7 test host), `kernel/src/ipc.rs` (4 canali, 4 handle per processo, chiusura con EOF/`EPIPE`), capacita per processo (`CAP_CONSOLE`, `CAP_IPC`, riservate `CAP_NET`/`CAP_FS`/`CAP_CLOCK`/`CAP_RANDOM`), syscall `ipc_send`, `ipc_recv` (bloccante), `ipc_wait` (timeout in tick), stato `Blocked` nello scheduler con risveglio su timer/yield, supervisore kernel `proc/supervisor.rs` che crea il canale, concede `console+ipc` e avvia un servizio Ring 3. `user-selftest` mode 2: riceve `ping` bloccato, risponde `pong`, verifica timeout 30 ms ed esce con codice 43. Verificato in QEMU BIOS e UEFI: 139 controlli, log `IPC: sent 4 bytes "ping" to blocked pid 3`, `IPC: pid 3 replied "pong"`.
 - **0.6-A1 — Processi Ring 3, scheduler, ELF loader e syscall**: kernel task terminale separato (`terminal_main`) non preemptito dal timer; task utente preemptiti da IRQ0 con quantum 2 tick (20 ms); cambio contesto con `int 0x81`; GDT estesa con segmenti utente (`USER_CS=0x2B`, `USER_DS=0x33`), `TSS.rsp0`; NX globale (`EFER.NXE`), `FLAG_USER`/`FLAG_NX` in paging; PML4 proprio per ogni processo, stack utente 32 KiB con guard page; ELF64 loader con validazione header/segmenti; syscall `int 0x80` (gate DPL 3) con `SYS_EXIT`, `SYS_WRITE`, `SYS_GETPID`, `SYS_YIELD` e validazione puntatori; eccezioni in Ring 3 terminano solo il processo. Nuovi crate `crates/gemini-abi` e `services/user-selftest` (ELF 8.944 byte, due PT_LOAD, caricato come modulo Limine). Verificato in QEMU BIOS e UEFI: 132 controlli, `hello from ring 3`, exit 42, PID 2 terminato con `#PF` (vector 14, error 0x5) senza panico.
 - Progettazione 0.6 in `docs/AI_SERVICE_DESIGN.md`: servizio AI userspace separato con Ollama e Google Gemini, percorso di rete per i processi (socket API, TCP robusto), TLS 1.3 con verifica certificati (CSPRNG, RTC, bundle CA), HTTP/1.1 streaming, JSON, cronologia, segreti, fasi 0.6-A/0.6-B/0.6-C e criteri di accettazione. **Solo progettazione**: nessun codice 0.6, nessuna dipendenza TLS, nessun servizio.
 
@@ -12,10 +13,11 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 - Aggiornati AI.md, ROADMAP.md, ARCHITECTURE.md, COMPATIBILITY.md, SECURITY.md e README IT/EN con i prerequisiti mancanti per il 0.6 e i link alla progettazione.
 
 ### Verified
+- 0.6-A2: clippy `-D warnings` pulito (host, kernel, user-selftest), 119 test host superati (7 nuovi `gemini-ipc`), ISO 5.052.416 byte SHA256 `9e887d27e670cb9b9e20e8f2eb549468f15541cc55d5ede68487f4211056b5aa`, QEMU BIOS e UEFI `PASSED` con 139 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace + ipc. Log: `Supervisor: ipc selftest pid 3 started, caps console+ipc, handle 1 (9096 byte ELF)`, `IPC: sent 4 bytes "ping" to blocked pid 3`, `[user] ipc-selftest: received ping`, `IPC: pid 3 replied "pong" (4 bytes)`, `[user] ipc-selftest: wait timeout ok`, `User: pid 3 exited with code 43`.
 - 0.6-A1: `cargo clippy -D warnings` pulito (host, kernel, user-selftest), 112 test host superati, `./scripts/build-iso.sh` OK (ISO 5.046.272 byte, SHA256 `153a4256d715921b49f6ee71fb76fcec07c1d8ca6e006a22a6ff79d9561379af`), `./tests/boot_qemu.sh` BIOS e UEFI `PASSED` con 132 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace. Log: `[user] user-selftest: hello from ring 3`, `User: pid 1 exited with code 42`, `User: pid 2 killed by CPU exception vector=14 error=0x5`.
 
 ### Planned
-- 0.6: servizio AI userspace per Ollama e Google Gemini (0.6-A1 fatto; in corso 0.6-A2)
+- 0.6: servizio AI userspace per Ollama e Google Gemini (0.6-A1 e 0.6-A2 fatti; in corso 0.6-A3)
 - 0.7: desktop grafico
 - 0.8: port ARMv6 Raspberry Pi 1
 - 0.9: installer e immagini distribuite

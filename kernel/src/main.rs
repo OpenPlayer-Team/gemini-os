@@ -25,6 +25,7 @@ mod disk;
 mod fs;
 mod heap;
 mod input;
+mod ipc;
 mod limine;
 mod memory;
 mod net;
@@ -411,8 +412,8 @@ pub extern "C" fn _start() -> ! {
     match limine::module(0) {
         Some(file) => match file.bytes() {
             Some(bytes) => {
-                let first = proc::spawn_user(bytes, 0);
-                let fault = proc::spawn_user(bytes, 1);
+                let first = proc::spawn_user(bytes, 0, gemini_abi::CAP_CONSOLE, None);
+                let fault = proc::spawn_user(bytes, 1, gemini_abi::CAP_CONSOLE, None);
                 match (first, fault) {
                     (Ok(pid1), Ok(pid2)) => log.ok(format_args!(
                         "User: selftest ELF {} bytes ({}), pid {} and {} ready",
@@ -431,6 +432,17 @@ pub extern "C" fn _start() -> ! {
             None => log.warn(format_args!("User: module 0 has no usable bytes")),
         },
         None => log.info(format_args!("User: no module provided by the bootloader")),
+    }
+
+    // Supervisor (0.6-A2): IPC channel + Ring 3 service with capabilities.
+    match proc::supervisor::start_ipc_selftest() {
+        Ok(started) => log.ok(format_args!(
+            "Supervisor: ipc selftest pid {} started, caps console+ipc, handle 1 ({} byte ELF)",
+            started.pid, started.bytes
+        )),
+        Err(reason) => log.warn(format_args!(
+            "Supervisor: ipc selftest not started ({reason})"
+        )),
     }
 
     log.ok(format_args!(
@@ -462,7 +474,9 @@ extern "C" fn terminal_main() -> ! {
             core::arch::asm!("sti; hlt", options(nomem, nostack));
         }
         net::poll();
+        proc::supervisor::on_terminal_tick();
         proc::yield_to_users();
+        proc::supervisor::on_terminal_tick();
         while let Some(event) = input::pop() {
             let redraw = match event {
                 KeyEvent::Char(ch) => editor.insert(ch),

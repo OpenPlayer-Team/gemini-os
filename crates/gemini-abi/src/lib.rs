@@ -15,11 +15,36 @@ pub const SYS_WRITE: u64 = 1;
 pub const SYS_YIELD: u64 = 2;
 /// Return the process id.
 pub const SYS_GETPID: u64 = 3;
+/// Send one IPC message on a handle: `(handle, ptr, len)`.
+pub const SYS_IPC_SEND: u64 = 4;
+/// Receive one IPC message on a handle: `(handle, ptr, max_len)`; blocks.
+pub const SYS_IPC_RECV: u64 = 5;
+/// Wait until a handle is readable: `(handle, timeout_ms)`; 1 ready, 0 timeout.
+pub const SYS_IPC_WAIT: u64 = 6;
 
-/// Invalid argument.
-pub const EINVAL: i64 = -22;
+/// Capability bits (process permissions).
+pub const CAP_CONSOLE: u32 = 1 << 0;
+/// IPC channel send/receive/wait.
+pub const CAP_IPC: u32 = 1 << 1;
+/// Reserved for the socket API (0.6-A3).
+pub const CAP_NET: u32 = 1 << 2;
+/// Reserved for filesystem access to `/ai` (0.6-A5).
+pub const CAP_FS: u32 = 1 << 3;
+/// Reserved for the UTC clock syscall (0.6-A4).
+pub const CAP_CLOCK: u32 = 1 << 4;
+/// Reserved for the random syscall (0.6-A4).
+pub const CAP_RANDOM: u32 = 1 << 5;
+
+/// Operation not permitted (missing capability).
+pub const EPERM: i64 = -1;
+/// Resource temporarily unavailable (non-blocking send on a full ring).
+pub const EAGAIN: i64 = -11;
 /// Bad user pointer.
 pub const EFAULT: i64 = -14;
+/// Invalid argument.
+pub const EINVAL: i64 = -22;
+/// Broken pipe (peer endpoint closed).
+pub const EPIPE: i64 = -32;
 /// Unknown syscall.
 pub const ENOSYS: i64 = -38;
 
@@ -90,4 +115,35 @@ pub fn getpid() -> i64 {
 pub fn yield_now() -> i64 {
     // SAFETY: no arguments, no pointers.
     unsafe { syscall3(SYS_YIELD, 0, 0, 0) }
+}
+
+/// Send `len` bytes on an IPC handle. Returns bytes sent or a negative error.
+///
+/// # Safety
+///
+/// `ptr` must point to `len` readable bytes in the caller's address space.
+#[inline]
+pub unsafe fn ipc_send(handle: u64, ptr: *const u8, len: u64) -> i64 {
+    // SAFETY: caller guarantees the buffer is readable by this process.
+    unsafe { syscall3(SYS_IPC_SEND, handle, ptr as u64, len) }
+}
+
+/// Receive one IPC message into `ptr` (`max_len` bytes). Blocks until a
+/// message arrives or the peer closes (returns 0).
+///
+/// # Safety
+///
+/// `ptr` must point to `max_len` writable bytes in the caller's address space.
+#[inline]
+pub unsafe fn ipc_recv(handle: u64, ptr: *mut u8, max_len: u64) -> i64 {
+    // SAFETY: caller guarantees the buffer is writable by this process.
+    unsafe { syscall3(SYS_IPC_RECV, handle, ptr as u64, max_len) }
+}
+
+/// Wait until an IPC handle is readable, up to `timeout_ms` milliseconds.
+/// Returns 1 when readable, 0 on timeout, or a negative error.
+#[inline]
+pub fn ipc_wait(handle: u64, timeout_ms: u64) -> i64 {
+    // SAFETY: no pointers, only a handle number.
+    unsafe { syscall3(SYS_IPC_WAIT, handle, timeout_ms, 0) }
 }

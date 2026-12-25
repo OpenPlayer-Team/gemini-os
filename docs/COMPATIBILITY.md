@@ -6,8 +6,8 @@ Stato verificato per la versione **0.5.0** (25 dicembre 2026). "Verificato" sign
 
 | Piattaforma | Avvio | Stato | Prova |
 |---|---|---|---|
-| QEMU x86_64, BIOS (SeaBIOS), 256 MiB | ISO avviabile, Limine 12.12.0 | **Verificato** | `tests/boot_qemu.sh`: 132 controlli + tastiera + terminale + filesystem + rete + persistenza + ring-3 userspace, due avvii |
-| QEMU x86_64, UEFI (OVMF 4M), 512 MiB | ISO avviabile, Limine 12.12.0 | **Verificato** | `tests/boot_qemu.sh uefi`: 132 controlli + tastiera + terminale + filesystem + rete + persistenza + ring-3 userspace, due avvii |
+| QEMU x86_64, BIOS (SeaBIOS), 256 MiB | ISO avviabile, Limine 12.12.0 | **Verificato** | `tests/boot_qemu.sh`: 139 controlli + tastiera + terminale + filesystem + rete + persistenza + ring-3 userspace + ipc, due avvii |
+| QEMU x86_64, UEFI (OVMF 4M), 512 MiB | ISO avviabile, Limine 12.12.0 | **Verificato** | `tests/boot_qemu.sh uefi`: 139 controlli + tastiera + terminale + filesystem + rete + persistenza + ring-3 userspace + ipc, due avvii |
 | QEMU x86_64, NIC e1000 82540EM + rete utente | DHCP, ICMP, DNS, TCP, HTTP, firewall | **Verificato** | log BIOS e UEFI + server HTTP locale + `curl` del host |
 | QEMU x86_64 senza NIC (`-nic none` o `-net none`) | Avvio, terminale, filesystem; riga `[INFO] Net: no e1000 NIC found` | Solo percorso di codice; non coperto dal test automatico | — |
 | VirtualBox x86_64 BIOS/UEFI | — | **Non verificato** | — |
@@ -36,8 +36,9 @@ Stato verificato per la versione **0.5.0** (25 dicembre 2026). "Verificato" sign
 | Client `fetch HOST PORT PATH` | Verificato | `HTTP/1.0 200 OK (220 bytes in 2 segments)` da server `python3` locale |
 | Firewall `fw block/allow/remove tcp\|udp PORT` | Verificato per `block`/`allow` su TCP 8080 e per il comando `fw` | `fw remove` e regole UDP non coperte dal test QEMU |
 | `net` contatori e stato | Verificato | contatori RX/TX, protocolli, servizio, firewall |
-| 112 test host (`cargo test`) | Verificato | 14 `gemini-net`, 6 `gemini-e1000` in più |
+| 119 test host (`cargo test`) | Verificato | 14 `gemini-net`, 6 `gemini-e1000`, 7 `gemini-ipc` in più |
 | 0.6-A1: processi Ring 3, ELF64, syscall, isolamento | Verificato in QEMU BIOS/UEFI | `user-selftest`: write, exit 42; fault `#PF` (vector 14) solo per il PID 2; nessun panico |
+| 0.6-A2: IPC, handle, capability, supervisore, attesa bloccante | Verificato in QEMU BIOS/UEFI | PID 3 bloccato in `recv`, `ping`/`pong`, timeout `ipc_wait` 30 ms, exit 43; 7 test host `gemini-ipc` |
 
 ## Funzionalità non presenti o non verificate in 0.5.0
 

@@ -19,7 +19,7 @@
 
 | Boot | Atteso dalla struttura ISO | Verificato in QEMU | Verificato in VirtualBox |
 |---|---|---|---|
-| BIOS legacy | Sì (El Torito + `limine bios-install`) | Sì (due avvii, 132 controlli + tastiera + terminale + filesystem + rete + persistenza + ring-3 userspace) | **No** |
+| BIOS legacy | Sì (El Torito + `limine bios-install`) | Sì (due avvii, 139 controlli + tastiera + terminale + filesystem + rete + persistenza + ring-3 userspace + ipc) | **No** |
 | UEFI | Sì (`limine-uefi-cd.bin` + `EFI/BOOT/BOOTX64.EFI`) | Sì (OVMF, `-machine pc`, due avvii, 126 controlli + tastiera + terminale + filesystem + rete + persistenza) | **No** |
 | Disco ATA/IDE con GemFS | Sì (driver ATA PIO primary master) | Sì (disco raw 1 MiB emulato da QEMU) | **No** |
 | NIC e1000 + DHCP + ping + servizio 8080 | Sì (driver e1000, stack IPv4) | Sì (e1000 QEMU con rete utente e `hostfwd`) | **No** |

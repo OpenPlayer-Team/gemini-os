@@ -1,6 +1,6 @@
-# Test e risultati — 0.5.0 e 0.6-A1
+# Test e risultati — 0.5.0, 0.6-A1 e 0.6-A2
 
-Report della build **0.5.0** verificata il 25 dicembre 2026 in questo ambiente, con l'aggiunta della fase **0.6-A1** (processi Ring 3 e syscall). Tutti i numeri, gli hash e le righe di log qui riportati vengono dalle esecuzioni reali. Le voci non eseguite sono elencate in [Non eseguito](#non-eseguito).
+Report della build **0.5.0** verificata il 25 dicembre 2026 in questo ambiente, con l'aggiunta delle fasi **0.6-A1** (processi Ring 3 e syscall) e **0.6-A2** (IPC, capability, supervisore). Tutti i numeri, gli hash e le righe di log qui riportati vengono dalle esecuzioni reali. Le voci non eseguite sono elencate in [Non eseguito](#non-eseguito).
 
 ## 0.6-A1 — Processi Ring 3, scheduler, ELF loader, syscall (25 dicembre 2026)
 
@@ -35,6 +35,30 @@ Il PID 1 (`user_main` mode 0) esegue `SYS_GETPID` e `SYS_WRITE` e termina con `S
 - Eccezioni in Ring 3: `on_user_exception` termina il processo con log `killed by CPU exception`, senza panico del kernel.
 
 Non ancora coperto da 0.6-A1: IPC/capability, socket API, `wait` tra processi, TLS, HTTP/1.1, JSON, servizio AI, RTC, CSPRNG. Restano da fare in 0.6-A2..A5 e 0.6-B.
+
+## 0.6-A2 — IPC, capability, supervisore (25 dicembre 2026)
+
+| Verifica | Comando | Esito |
+|---|---|---|
+| Test host | `cargo test --workspace --exclude gemini-kernel --locked --offline` | **119 test superati** (7 nuovi `gemini-ipc`), 0 falliti |
+| Clippy host, kernel, user-selftest | `cargo clippy ... -- -D warnings` | Pulito (0 warning) |
+| Build kernel + ISO + ELF utente | `./scripts/build-iso.sh` | ISO 5.052.416 byte, SHA256 `9e887d27e670cb9b9e20e8f2eb549468f15541cc55d5ede68487f4211056b5aa`; `user-selftest.elf` 9.096 byte |
+| Test QEMU BIOS | `./tests/boot_qemu.sh` | **PASSED** [bios], 139 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace + ipc |
+| Test QEMU UEFI | `OVMF_CODE=... OVMF_VARS=... ./tests/boot_qemu.sh uefi` | **PASSED** [uefi], 139 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace + ipc |
+
+Righe reali del log seriale (bios):
+
+```text
+[gemini] User: selftest ELF 9096 bytes (/boot/user-selftest.elf), pid 1 and 2 ready
+[gemini] Supervisor: ipc selftest pid 3 started, caps console+ipc, handle 1 (9096 byte ELF)
+[gemini] IPC: sent 4 bytes "ping" to blocked pid 3
+[user] ipc-selftest: received ping
+[gemini] IPC: pid 3 replied "pong" (4 bytes)
+[user] ipc-selftest: wait timeout ok
+[gemini] User: pid 3 exited with code 43
+```
+
+Il PID 3 (mode 2) si blocca in `ipc_recv` sull'handle 1; il terminale verifica lo stato `Blocked`, invia `ping`, il servizio risponde `pong`, verifica che `ipc_wait(1, 30)` scada (ritorno 0) ed esce con 43. Nuovi controlli: riga `Supervisor: ipc selftest pid 3 started, caps console+ipc, handle 1`, `IPC: sent 4 bytes "ping" to blocked pid 3`, `[user] ipc-selftest: received ping`, `IPC: pid 3 replied "pong" (4 bytes)`, `[user] ipc-selftest: wait timeout ok`, `User: pid 3 exited with code 43`, assenza di `ipc-selftest: bad ping`. Messaggio finale: `RESULT: QEMU boot test PASSED [bios|uefi] (0.5.0, x86_64, 139 checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace + ipc)`.
 
 ## Ambiente
 
