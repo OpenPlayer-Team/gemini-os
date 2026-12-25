@@ -138,3 +138,17 @@ Il kernel 0.5.0 è un prototipo sperimentale: gira tutto in Ring 0, single-core,
 - `font8x8_basic` di Daniel Hepper, Public Domain, derivato dai font VGA IBM di Marcel Sondaar; tabella inclusa in `drivers/framebuffer/src/font.rs`.
 
 Nessuna licenza è stata ancora scelta per il progetto GEMINI-OS.
+
+
+## Desktop preview 0.7-A
+
+The Limine menu exposes two boot modes: the existing interactive terminal and
+an early native framebuffer desktop shell. Select **GEMINI-OS 0.7 preview
+(desktop)** to open the desktop. Press **2-5** to inspect Files, System Monitor,
+Settings and AI Assistant; press **T** to switch to the interactive terminal.
+This is a first UI milestone, not a full window manager: interactive file
+browsing, persistent settings and AI connectivity are not implemented. The AI
+panel explicitly reports that its provider backend is not active.
+
+The terminal entry remains the default so the established BIOS/UEFI QEMU
+terminal tests continue to exercise the stable path.
