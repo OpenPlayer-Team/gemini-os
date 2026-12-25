@@ -23,20 +23,21 @@ SECTIONS
         *(.rodata .rodata.*)
     } :rodata
 
+    /* Limine writes response pointers into these request structures. */
     .limine_requests_start : ALIGN(8)
     {
         KEEP(*(.limine_requests_start))
-    } :rodata
+    } :data
 
     .limine_requests : ALIGN(8)
     {
         KEEP(*(.limine_requests))
-    } :rodata
+    } :data
 
     .limine_requests_end : ALIGN(8)
     {
         KEEP(*(.limine_requests_end))
-    } :rodata
+    } :data
 
     .data : ALIGN(4K)
     {

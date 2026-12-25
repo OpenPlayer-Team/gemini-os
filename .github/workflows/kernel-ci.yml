@@ -42,6 +42,7 @@ jobs:
           file target/x86_64-unknown-none/release/gemini-os-kernel
           readelf -h target/x86_64-unknown-none/release/gemini-os-kernel
           readelf -l target/x86_64-unknown-none/release/gemini-os-kernel
+          readelf -S target/x86_64-unknown-none/release/gemini-os-kernel
 
       - name: Build hybrid BIOS/UEFI ISO
         run: ./scripts/build-iso.sh
@@ -58,10 +59,17 @@ jobs:
           status=$?
           set -e
           cat qemu-serial.log
-          if ! grep -q "Rust bare-metal kernel entry reached" qemu-serial.log; then
-            echo "Kernel entry marker not found in QEMU serial output (qemu exit: $status)." >&2
-            exit 1
-          fi
+          for marker in \
+            "Rust bare-metal kernel entry reached" \
+            "HHDM offset:" \
+            "Memory map entries:" \
+            "Usable memory (bytes):" \
+            "Framebuffer:"; do
+            if ! grep -q "$marker" qemu-serial.log; then
+              echo "Required boot marker missing: $marker (qemu exit: $status)." >&2
+              exit 1
+            fi
+          done
 
       - name: Upload boot artifacts
         uses: actions/upload-artifact@v4
