@@ -9,16 +9,17 @@ La roadmap seguente è quella richiesta per GEMINI-OS. Un milestone è "completa
 | **0.3** | Terminale e input (terminale interattivo, driver tastiera, modalità terminale) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
 | **0.4** | Filesystem e storage (driver disco, filesystem, permessi, test) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox e hardware reale **non verificati** |
 | **0.5** | Networking e servizi (stack TCP/IP, configurazione, servizi, firewall) | **Completato in QEMU (BIOS e UEFI)**; VirtualBox, NIC reale e hardware reale **non verificati** |
-| **0.6** | Assistente AI: servizio userspace separato, Ollama e Gemini, provider selector, streaming, cronologia, segreti protetti | **In corso**: 0.6-A1 (processi Ring 3, scheduler, ELF loader, syscall) fatto e verificato in QEMU BIOS/UEFI; mancano IPC, rete per processi, TLS, HTTP/JSON e servizio AI |
+| **0.6** | Assistente AI: servizio userspace separato, Ollama e Gemini, provider selector, streaming, cronologia, segreti protetti | **In corso**: 0.6-A1 fatto e verificato; nucleo IPC 0.6-A2 verificato in QEMU BIOS/UEFI; mancano supervisore completo, rete per processi, TLS, HTTP/JSON e servizio AI |
 | **0.7** | Desktop grafico moderno: tema scuro, lime/viola, finestre, taskbar, terminale, file manager, impostazioni, monitor di sistema, AI Assistant; UI leggera per hardware limitato | Pianificato — non implementato |
 | **0.8** | Porting ARMv6 Raspberry Pi 1 Model B/B+: kernel ARM1176JZF-S/ARMv6ZK, immagine microSD `.img`, test | Pianificato — solo analisi in [RASPBERRY_PI_1.md](RASPBERRY_PI_1.md) |
 | **0.9** | Installer e immagini distribuite (ISO, disco virtuale, microSD) con checksum | Pianificato — non implementato |
 | **1.0** | Release stabile solo dopo tutti i test previsti | Non raggiunto |
 
-## Dettaglio 0.6 (in corso: 0.6-A1 fatto)
+## Dettaglio 0.6 (in corso: 0.6-A1 fatto; 0.6-A2 IPC kernel core in corso)
 
 - Progettazione completa in [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md): architettura, prerequisiti reali mancanti, fasi 0.6-A (piattaforma), 0.6-B (servizio), 0.6-C (verifica), criteri di accettazione, rischi e limiti dichiarati.
 - **0.6-A1 fatto e verificato in QEMU BIOS/UEFI** (132 controlli, 25 dicembre 2026): task terminale separato, task utente preemptiti dal timer (quantum 20 ms), cambio contesto via `int 0x81`, GDT con segmenti utente (`USER_CS=0x2B`, `USER_DS=0x33`), `TSS.rsp0`, NX globale, PML4 proprio e stack 32 KiB con guard page per processo, loader ELF64, syscall `int 0x80` (`exit`, `write`, `getpid`, `yield`) con validazione puntatori, fault in Ring 3 isolati al processo. Crate `gemini-abi`, servizio di test `services/user-selftest` caricato come modulo Limine: `hello from ring 3`, exit 42, secondo processo terminato da `#PF` (vector 14) senza panico.
+- **0.6-A2 IPC kernel core fatto e verificato in QEMU BIOS/UEFI** (136 controlli, 25 dicembre 2026): syscall `ipc_send`/`ipc_recv`/`ipc_wait`, canali circolari da 8 KiB, endpoint ownership per PID e handle assegnati dal kernel; il self-test usa tre processi e verifica `ping` IPC. Il supervisore completo e l'avvio userspace di `ai-service` restano da completare.
 - Ancora mancanti in 0.6: IPC/capability e supervisore, socket API e TCP robusto, HTTP/1.1 con chunked/streaming, JSON parser, TLS 1.3 con verifica certificati, CSPRNG, RTC UTC, bundle CA, servizio `services/ai-service/`, test con CA e server mock. GemFS v1 (file 4 KiB) basta solo per configurazione minima e cronologia ridotta.
 
 ## Dettaglio 0.5.0 (fatto)

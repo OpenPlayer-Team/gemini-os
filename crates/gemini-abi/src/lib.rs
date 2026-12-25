@@ -15,6 +15,12 @@ pub const SYS_WRITE: u64 = 1;
 pub const SYS_YIELD: u64 = 2;
 /// Return the process id.
 pub const SYS_GETPID: u64 = 3;
+/// Send bytes through an IPC endpoint: `(handle, ptr, len)`.
+pub const SYS_IPC_SEND: u64 = 4;
+/// Receive bytes from an IPC endpoint: `(handle, ptr, max_len)`.
+pub const SYS_IPC_RECV: u64 = 5;
+/// Block until an IPC endpoint has data: `(handle, timeout_ms, 0)`.
+pub const SYS_IPC_WAIT: u64 = 6;
 
 /// Invalid argument.
 pub const EINVAL: i64 = -22;
@@ -22,6 +28,8 @@ pub const EINVAL: i64 = -22;
 pub const EFAULT: i64 = -14;
 /// Unknown syscall.
 pub const ENOSYS: i64 = -38;
+/// Resource temporarily unavailable.
+pub const EAGAIN: i64 = -11;
 
 /// Raw three-argument syscall.
 ///
@@ -90,4 +98,30 @@ pub fn getpid() -> i64 {
 pub fn yield_now() -> i64 {
     // SAFETY: no arguments, no pointers.
     unsafe { syscall3(SYS_YIELD, 0, 0, 0) }
+}
+
+/// Send `len` bytes through IPC `handle`.
+///
+/// # Safety
+///
+/// `ptr` must point to `len` readable bytes in the caller's address space.
+#[inline]
+pub unsafe fn ipc_send(handle: u64, ptr: *const u8, len: u64) -> i64 {
+    unsafe { syscall3(SYS_IPC_SEND, handle, ptr as u64, len) }
+}
+
+/// Receive at most `max_len` bytes from IPC `handle`.
+///
+/// # Safety
+///
+/// `ptr` must point to `max_len` writable bytes in the caller's address space.
+#[inline]
+pub unsafe fn ipc_recv(handle: u64, ptr: *mut u8, max_len: u64) -> i64 {
+    unsafe { syscall3(SYS_IPC_RECV, handle, ptr as u64, max_len) }
+}
+
+/// Cooperative blocking wait for IPC `handle`.
+#[inline]
+pub fn ipc_wait(handle: u64, timeout_ms: u64) -> i64 {
+    unsafe { syscall3(SYS_IPC_WAIT, handle, timeout_ms, 0) }
 }

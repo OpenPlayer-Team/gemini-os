@@ -413,22 +413,39 @@ pub extern "C" fn _start() -> ! {
             Some(bytes) => {
                 let first = proc::spawn_user(bytes, 0);
                 let fault = proc::spawn_user(bytes, 1);
-                match (first, fault) {
-                    (Ok(pid1), Ok(pid2)) => log.ok(format_args!(
-                        "User: selftest ELF {} bytes ({}), pid {} and {} ready",
-                        bytes.len(),
-                        file.path().unwrap_or("module"),
-                        pid1,
-                        pid2
-                    )),
-                    (first, fault) => log.warn(format_args!(
-                        "User: selftest not started ({:?}, {:?})",
+                let ipc_receiver = proc::spawn_user(bytes, 2);
+                match (first, fault, ipc_receiver) {
+                    (Ok(pid1), Ok(pid2), Ok(pid3)) => {
+                        match proc::create_ipc_pair(pid1, pid3) {
+                            Ok(()) => log.ok(format_args!(
+                                "User: selftest ELF {} bytes ({}), pid {}, {} and {} ready; IPC pair pid {}->{}",
+                                bytes.len(),
+                                file.path().unwrap_or("module"),
+                                pid1,
+                                pid2,
+                                pid3,
+                                pid1,
+                                pid3
+                            )),
+                            Err(reason) => log.warn(format_args!(
+                                "User: IPC pair not created ({reason})"
+                            )),
+                        }
+                    }
+                    (first, fault, ipc_receiver) => log.warn(format_args!(
+                        "User: selftest not started ({:?}, {:?}, {:?})",
                         first.err(),
-                        fault.err()
+                        fault.err(),
+                        ipc_receiver.err()
                     )),
                 }
             }
-            None => log.warn(format_args!("User: module 0 has no usable bytes")),
+            None => log.warn(format_args!(
+                "User: module 0 has no usable bytes (address=0x{:x} size={} hhdm={:?})",
+                file.address,
+                file.size,
+                paging::hhdm()
+            )),
         },
         None => log.info(format_args!("User: no module provided by the bootloader")),
     }

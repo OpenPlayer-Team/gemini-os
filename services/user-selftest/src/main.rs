@@ -6,6 +6,7 @@
 //!   exit with code 42.
 //! - mode 1: deliberately read a kernel address; the kernel must kill only
 //!   this process (no kernel panic).
+//! - mode 2: receive an IPC message and verify it.
 
 #![no_std]
 #![no_main]
@@ -57,11 +58,39 @@ pub extern "C" fn user_main(mode: u64) -> i64 {
         return 99 + (value & 1) as i64;
     }
 
+    if mode == 2 {
+        let mut message = [0u8; 16];
+        loop {
+            // SAFETY: message is writable user memory owned by this process.
+            let received =
+                unsafe { gemini_abi::ipc_recv(0, message.as_mut_ptr(), message.len() as u64) };
+            if received > 0 {
+                if &message[..received as usize] == b"ping" {
+                    write_line(b"user-selftest: ipc ping received\n");
+                    return 43;
+                }
+                write_line(b"user-selftest: ipc unexpected payload\n");
+                return 98;
+            }
+            if received != 0 {
+                gemini_abi::yield_now();
+            }
+        }
+    }
+
     let pid = gemini_abi::getpid();
     if pid <= 0 {
         write_line(b"user-selftest: bad pid\n");
         return 97;
     }
+    let mut message = [0u8; 4];
+    message.copy_from_slice(b"ping");
+    // SAFETY: message is readable user memory owned by this process.
+    if unsafe { gemini_abi::ipc_send(0, message.as_ptr(), message.len() as u64) } < 0 {
+        write_line(b"user-selftest: ipc send failed\n");
+        return 96;
+    }
     write_line(b"user-selftest: hello from ring 3\n");
+    write_line(b"user-selftest: ipc ping sent\n");
     42
 }

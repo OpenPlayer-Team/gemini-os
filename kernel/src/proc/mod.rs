@@ -18,7 +18,10 @@ use core::ptr;
 use core::slice;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use gemini_abi::{EFAULT, EINVAL, ENOSYS, SYS_EXIT, SYS_GETPID, SYS_WRITE, SYS_YIELD};
+use gemini_abi::{
+    EAGAIN, EFAULT, EINVAL, ENOSYS, SYS_EXIT, SYS_GETPID, SYS_IPC_RECV, SYS_IPC_SEND, SYS_IPC_WAIT,
+    SYS_WRITE, SYS_YIELD,
+};
 use gemini_memory::pmm::PAGE_SIZE;
 
 use crate::arch::x86_64::KERNEL_CS;
@@ -36,12 +39,17 @@ pub const USER_STACK_TOP: u64 = 0x0000_7000_0000_0000;
 /// User stack size in 4 KiB pages (32 KiB).
 pub const USER_STACK_PAGES: usize = 8;
 const MAX_USER_WRITE: u64 = 512;
+const IPC_CHANNELS: usize = 4;
+const IPC_ENDPOINTS: usize = 8;
+const IPC_CAPACITY: usize = 8 * 1024;
+const IPC_HANDLE_NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TaskState {
     Unused,
     Ready,
     Running,
+    Blocked,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +67,7 @@ struct Task {
     frame_rsp: u64,
     stack_top: u64,
     quantum: u32,
+    ipc_handles: [u32; 4],
 }
 
 const EMPTY_TASK: Task = Task {
@@ -69,7 +78,51 @@ const EMPTY_TASK: Task = Task {
     frame_rsp: 0,
     stack_top: 0,
     quantum: 0,
+    ipc_handles: [IPC_HANDLE_NONE; 4],
 };
+
+#[derive(Clone, Copy)]
+struct IpcEndpoint {
+    used: bool,
+    channel: usize,
+    send: bool,
+    owner: u32,
+}
+
+const EMPTY_ENDPOINT: IpcEndpoint = IpcEndpoint {
+    used: false,
+    channel: 0,
+    send: false,
+    owner: 0,
+};
+
+#[derive(Clone, Copy)]
+struct IpcChannel {
+    used: bool,
+    buffer: [u8; IPC_CAPACITY],
+    read: usize,
+    write: usize,
+    len: usize,
+    waiting_pid: u32,
+}
+
+impl IpcChannel {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            buffer: [0; IPC_CAPACITY],
+            read: 0,
+            write: 0,
+            len: 0,
+            waiting_pid: 0,
+        }
+    }
+}
+
+static IPC_ENDPOINT_TABLE: SyncUnsafeCell<[IpcEndpoint; IPC_ENDPOINTS]> =
+    SyncUnsafeCell::new([EMPTY_ENDPOINT; IPC_ENDPOINTS]);
+static IPC_CHANNEL_TABLE: SyncUnsafeCell<[IpcChannel; IPC_CHANNELS]> =
+    SyncUnsafeCell::new([IpcChannel::empty(); IPC_CHANNELS]);
 
 static TASKS: SyncUnsafeCell<[Task; MAX_TASKS]> = SyncUnsafeCell::new([EMPTY_TASK; MAX_TASKS]);
 static KERNEL_STACKS: SyncUnsafeCell<[[u8; KERNEL_STACK_SIZE]; MAX_TASKS]> =
@@ -218,6 +271,7 @@ pub fn start_terminal(entry: extern "C" fn() -> !) -> ! {
             frame_rsp: frame_addr,
             stack_top: top,
             quantum: u32::MAX,
+            ipc_handles: [IPC_HANDLE_NONE; 4],
         };
         *CURRENT.get() = 0;
     }
@@ -261,9 +315,69 @@ pub fn spawn_user(elf_bytes: &[u8], arg: u64) -> Result<u32, &'static str> {
             frame_rsp: frame_addr,
             stack_top: top,
             quantum: QUANTUM_TICKS,
+            ipc_handles: [IPC_HANDLE_NONE; 4],
         };
     }
     Ok(pid)
+}
+
+/// Create a one-way IPC pair and assign its send/receive endpoints to two
+/// user processes. The sender and receiver each receive handle 0.
+pub fn create_ipc_pair(sender_pid: u32, receiver_pid: u32) -> Result<(), &'static str> {
+    let channel =
+        (0..IPC_CHANNELS).find(|&index| unsafe { !(*IPC_CHANNEL_TABLE.get())[index].used });
+    let channel = channel.ok_or("no free IPC channel")?;
+    let endpoint_slots = unsafe { &mut *IPC_ENDPOINT_TABLE.get() };
+    let send_endpoint = (0..IPC_ENDPOINTS).find(|&index| !endpoint_slots[index].used);
+    let send_endpoint = send_endpoint.ok_or("no free IPC endpoint")?;
+    let recv_endpoint =
+        (send_endpoint + 1..IPC_ENDPOINTS).find(|&index| !endpoint_slots[index].used);
+    let recv_endpoint = recv_endpoint.ok_or("no free IPC endpoint")?;
+
+    // SAFETY: single CPU, interrupt-disabled setup called by the kernel task.
+    unsafe {
+        (*IPC_CHANNEL_TABLE.get())[channel] = IpcChannel {
+            used: true,
+            buffer: [0; IPC_CAPACITY],
+            read: 0,
+            write: 0,
+            len: 0,
+            waiting_pid: 0,
+        };
+        endpoint_slots[send_endpoint] = IpcEndpoint {
+            used: true,
+            channel,
+            send: true,
+            owner: sender_pid,
+        };
+        endpoint_slots[recv_endpoint] = IpcEndpoint {
+            used: true,
+            channel,
+            send: false,
+            owner: receiver_pid,
+        };
+    }
+
+    let tasks = unsafe { &mut *TASKS.get() };
+    let mut assigned = 0;
+    for task in &mut tasks[1..] {
+        if task.pid == sender_pid || task.pid == receiver_pid {
+            task.ipc_handles[0] = if task.pid == sender_pid {
+                send_endpoint as u32
+            } else {
+                recv_endpoint as u32
+            };
+            assigned += 1;
+        }
+    }
+    if assigned != 2 {
+        return Err("IPC process not found");
+    }
+    Ok(())
+}
+
+fn task_index_by_pid(pid: u32) -> Option<usize> {
+    (1..MAX_TASKS).find(|&index| unsafe { (*TASKS.get())[index].pid == pid })
 }
 
 fn map_user_stack(pml4: u64) -> Result<(), &'static str> {
@@ -429,6 +543,9 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> *mut InterruptFrame {
         }
         SYS_WRITE => sys_write(a1, a2, a3),
         SYS_GETPID => i64::from(pid),
+        SYS_IPC_SEND => sys_ipc_send(current, a1, a2, a3),
+        SYS_IPC_RECV => return sys_ipc_recv(current, frame, a1, a2, a3),
+        SYS_IPC_WAIT => return sys_ipc_wait(current, frame, a1),
         SYS_YIELD => {
             // SAFETY: single CPU.
             unsafe {
@@ -450,6 +567,129 @@ pub fn on_syscall(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     // SAFETY: frame is writable.
     unsafe {
         (*frame).rax = result as u64;
+    }
+    frame
+}
+
+fn ipc_endpoint(current: usize, handle: u64) -> Option<(usize, IpcEndpoint)> {
+    if handle as usize >= 4 {
+        return None;
+    }
+    let endpoint_index = unsafe { (*TASKS.get())[current].ipc_handles[handle as usize] };
+    if endpoint_index == IPC_HANDLE_NONE {
+        return None;
+    }
+    let endpoint = unsafe { (*IPC_ENDPOINT_TABLE.get())[endpoint_index as usize] };
+    if !endpoint.used {
+        return None;
+    }
+    Some((endpoint_index as usize, endpoint))
+}
+
+fn sys_ipc_send(current: usize, handle: u64, ptr: u64, len: u64) -> i64 {
+    let Some((_, endpoint)) = ipc_endpoint(current, handle) else {
+        return EINVAL;
+    };
+    if !endpoint.send || len == 0 || len > IPC_CAPACITY as u64 {
+        return EINVAL;
+    }
+    // SAFETY: only the current process address space is inspected.
+    let Some(bytes) = (unsafe { uaccess::copy_from_current(ptr, len) }) else {
+        return EFAULT;
+    };
+    // SAFETY: single CPU, interrupt-disabled kernel IPC path.
+    unsafe {
+        let channel = &mut (*IPC_CHANNEL_TABLE.get())[endpoint.channel];
+        if !channel.used || channel.len.saturating_add(bytes.len()) > IPC_CAPACITY {
+            return EAGAIN;
+        }
+        for &byte in bytes {
+            channel.buffer[channel.write] = byte;
+            channel.write = (channel.write + 1) % IPC_CAPACITY;
+            channel.len += 1;
+        }
+        if channel.waiting_pid != 0 {
+            let waiter = channel.waiting_pid;
+            channel.waiting_pid = 0;
+            if let Some(index) = task_index_by_pid(waiter) {
+                (*TASKS.get())[index].state = TaskState::Ready;
+            }
+        }
+    }
+    len as i64
+}
+
+fn sys_ipc_recv(
+    current: usize,
+    frame: *mut InterruptFrame,
+    handle: u64,
+    ptr: u64,
+    max_len: u64,
+) -> *mut InterruptFrame {
+    let Some((_, endpoint)) = ipc_endpoint(current, handle) else {
+        // SAFETY: frame is writable.
+        unsafe {
+            (*frame).rax = EINVAL as u64;
+        }
+        return frame;
+    };
+    if endpoint.send || max_len == 0 || max_len > IPC_CAPACITY as u64 {
+        unsafe {
+            (*frame).rax = EINVAL as u64;
+        }
+        return frame;
+    }
+    // SAFETY: single CPU, interrupt-disabled kernel IPC path.
+    unsafe {
+        let channel = &mut (*IPC_CHANNEL_TABLE.get())[endpoint.channel];
+        if channel.len == 0 {
+            channel.waiting_pid = endpoint.owner;
+            (*TASKS.get())[current].state = TaskState::Blocked;
+            (*frame).rax = 0;
+            if let Some(next) = pick_next(current) {
+                return switch_to(next, frame);
+            }
+            (*TASKS.get())[current].state = TaskState::Running;
+            return frame;
+        }
+        let count = channel.len.min(max_len as usize);
+        let mut bytes = [0u8; IPC_CAPACITY];
+        for byte in &mut bytes[..count] {
+            *byte = channel.buffer[channel.read];
+            channel.read = (channel.read + 1) % IPC_CAPACITY;
+        }
+        channel.len -= count;
+        // SAFETY: copy destination is validated before kernel memory access.
+        if !uaccess::copy_to_current(ptr, &bytes[..count]) {
+            (*frame).rax = EFAULT as u64;
+        } else {
+            (*frame).rax = count as u64;
+        }
+    }
+    frame
+}
+
+fn sys_ipc_wait(current: usize, frame: *mut InterruptFrame, handle: u64) -> *mut InterruptFrame {
+    let Some((_, endpoint)) = ipc_endpoint(current, handle) else {
+        unsafe {
+            (*frame).rax = EINVAL as u64;
+        }
+        return frame;
+    };
+    // SAFETY: single CPU, interrupt-disabled kernel IPC path.
+    unsafe {
+        let channel = &mut (*IPC_CHANNEL_TABLE.get())[endpoint.channel];
+        if channel.len == 0 {
+            channel.waiting_pid = endpoint.owner;
+            (*TASKS.get())[current].state = TaskState::Blocked;
+            (*frame).rax = 0;
+            if let Some(next) = pick_next(current) {
+                return switch_to(next, frame);
+            }
+            (*TASKS.get())[current].state = TaskState::Running;
+            return frame;
+        }
+        (*frame).rax = 0;
     }
     frame
 }
