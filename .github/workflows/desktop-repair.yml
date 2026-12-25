@@ -67,7 +67,7 @@ jobs:
         run: ./tests/boot_qemu.sh uefi
 
       - name: QEMU desktop screenshot and navigation test
-        run: ./tests/desktop_qemu.sh
+        run: bash ./tests/desktop_qemu.sh
 
       - name: Upload ISO, logs and desktop screenshots
         uses: actions/upload-artifact@v4
