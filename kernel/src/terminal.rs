@@ -1,19 +1,23 @@
-//! Interactive terminal commands (milestone 0.3).
+//! Interactive terminal commands (milestone 0.4).
 //!
-//! Commands only read kernel state (PMM, heap, PIT, version) or print text.
-//! The kernel starts no external program and touches no disk or network.
-//! Every output line is mirrored to COM1 with the `[terminal]` prefix so the
-//! automated QEMU test can check real command results.
+//! Commands read kernel state (PMM, heap, PIT, version), print text and, since
+//! milestone 0.4, manage files on the ATA disk through GemFS. The kernel starts
+//! no external program and touches no network. Every output line is mirrored
+//! to COM1 with the `[terminal]` prefix so the automated QEMU test can check
+//! real command results.
 
 use core::fmt::{self, Write as _};
 
+use gemini_fs::{
+    DIR_MODE_DEFAULT, DirEntry, FsError, KIND_DIR, MAX_DIR_ENTRIES, MAX_FILE_SIZE, format_mode,
+};
 use gemini_memory::pmm::PAGE_SIZE;
 use gemini_shell::History;
 
 use crate::bootlog::FixedString;
-use crate::{console, console_fb, heap, pmm, timer};
+use crate::{console, console_fb, disk, fs, heap, pmm, timer};
 
-/// Command names shown by `help`.
+/// Command names shown on the first line of `help`.
 const COMMAND_LIST: &str = "help, mem, ticks, uptime, version, history, echo, clear";
 /// Maximum length of one mirrored output line.
 const MAX_OUTPUT: usize = 160;
@@ -55,6 +59,12 @@ pub fn execute(input: &str, history: &History) -> Outcome {
     match command.name {
         "help" => {
             emit(format_args!("Commands: {COMMAND_LIST}"));
+            emit(format_args!(
+                "Filesystem: disk, format [force], ls [DIR], cat FILE, write FILE TEXT,"
+            ));
+            emit(format_args!(
+                "Filesystem: mkdir DIR, rm FILE, rmdir DIR, chmod MODE PATH."
+            ));
             emit(format_args!(
                 "Line editing: Left/Right, Home/End, Delete, Backspace; Up/Down history."
             ));
@@ -116,6 +126,179 @@ pub fn execute(input: &str, history: &History) -> Outcome {
             emit_serial(format_args!("Screen cleared."));
             return Outcome::Clear;
         }
+        "disk" => {
+            emit(format_args!("{}", disk::summary().as_str()));
+            if !disk::available() {
+                return Outcome::Continue;
+            }
+            let state = fs::with(|fs| {
+                let info = fs.info()?;
+                let stats = fs.stats()?;
+                Ok((info, stats))
+            });
+            match state {
+                Ok((info, stats)) => emit(format_args!(
+                    "GemFS v{}: {} blocks ({} KiB), {}/{} blocks free, {}/{} inodes free",
+                    info.version,
+                    info.block_count,
+                    u64::from(info.block_count) / 2,
+                    stats.free_blocks,
+                    stats.data_blocks,
+                    stats.free_inodes,
+                    stats.inode_count
+                )),
+                Err(FsError::NotFormatted) => {
+                    emit(format_args!("GemFS: not formatted (use 'format')"))
+                }
+                Err(err) => emit(format_args!("GemFS: {err}")),
+            }
+        }
+        "format" => {
+            let force = match command.args {
+                "" => false,
+                "force" => true,
+                _ => {
+                    emit(format_args!("Usage: format [force]"));
+                    return Outcome::Continue;
+                }
+            };
+            match fs::with(|fs| fs.info()) {
+                Ok(_info) if !force => emit(format_args!(
+                    "GemFS: already formatted; use 'format force' to erase it"
+                )),
+                Ok(_) | Err(FsError::NotFormatted) => match fs::with(|fs| fs.format()) {
+                    Ok(info) => emit(format_args!(
+                        "GemFS: formatted, v{}, {} blocks ({} KiB), {} data blocks, {} inodes",
+                        info.version,
+                        info.block_count,
+                        u64::from(info.block_count) / 2,
+                        info.data_blocks,
+                        info.inode_count
+                    )),
+                    Err(err) => emit(format_args!("format: {err}")),
+                },
+                Err(err) => emit(format_args!("format: {err}")),
+            }
+        }
+        "ls" => {
+            let path = if command.args.is_empty() {
+                "/"
+            } else {
+                command.args
+            };
+            let mut entries = alloc::vec![DirEntry::EMPTY; MAX_DIR_ENTRIES];
+            match fs::with(|fs| fs.list(path, &mut entries)) {
+                Ok(0) => emit(format_args!("ls {path}: empty directory")),
+                Ok(count) => {
+                    emit(format_args!("ls {path}: {count} entries"));
+                    for entry in entries.iter().take(count) {
+                        let mode = format_mode(entry.kind, entry.mode);
+                        let mode_text = core::str::from_utf8(&mode).unwrap_or("?");
+                        let slash = if entry.kind == KIND_DIR { "/" } else { "" };
+                        emit(format_args!(
+                            "  {mode_text} {:>5} {}{slash}",
+                            entry.size,
+                            entry.name()
+                        ));
+                    }
+                }
+                Err(err) => emit(format_args!("ls: {path}: {err}")),
+            }
+        }
+        "cat" => {
+            let path = command.args;
+            if path.is_empty() {
+                emit(format_args!("Usage: cat FILE"));
+            } else {
+                let mut buf = alloc::vec![0u8; MAX_FILE_SIZE];
+                match fs::with(|fs| fs.read_file(path, &mut buf)) {
+                    Ok(size) => {
+                        if size == 0 {
+                            emit(format_args!("{path}: empty file"));
+                        } else if let Ok(text) = core::str::from_utf8(&buf[..size]) {
+                            let mut lines = text.split('\n').peekable();
+                            while let Some(line) = lines.next() {
+                                if lines.peek().is_none() && line.is_empty() {
+                                    break;
+                                }
+                                let line = line.strip_suffix('\r').unwrap_or(line);
+                                emit(format_args!("{line}"));
+                            }
+                        } else {
+                            emit(format_args!("cat: {path}: binary data ({size} bytes)"));
+                        }
+                    }
+                    Err(err) => emit(format_args!("cat: {path}: {err}")),
+                }
+            }
+        }
+        "write" => match command.args.split_once(char::is_whitespace) {
+            Some((file, text)) => {
+                let text = text.trim_start();
+                if file.is_empty() || text.is_empty() {
+                    emit(format_args!("Usage: write FILE TEXT"));
+                } else {
+                    match fs::with(|fs| fs.write_file(file, text.as_bytes())) {
+                        Ok(()) => emit(format_args!("Wrote {} bytes to {file}", text.len())),
+                        Err(err) => emit(format_args!("write: {file}: {err}")),
+                    }
+                }
+            }
+            None => emit(format_args!("Usage: write FILE TEXT")),
+        },
+        "mkdir" => {
+            let dir = command.args;
+            if dir.is_empty() {
+                emit(format_args!("Usage: mkdir DIR"));
+            } else {
+                match fs::with(|fs| fs.make_dir(dir, DIR_MODE_DEFAULT)) {
+                    Ok(()) => emit(format_args!("Created directory {dir}")),
+                    Err(err) => emit(format_args!("mkdir: {dir}: {err}")),
+                }
+            }
+        }
+        "rm" => {
+            let path = command.args;
+            if path.is_empty() {
+                emit(format_args!("Usage: rm FILE"));
+            } else {
+                match fs::with(|fs| fs.remove_file(path)) {
+                    Ok(()) => emit(format_args!("Removed file {path}")),
+                    Err(err) => emit(format_args!("rm: {path}: {err}")),
+                }
+            }
+        }
+        "rmdir" => {
+            let path = command.args;
+            if path.is_empty() {
+                emit(format_args!("Usage: rmdir DIR"));
+            } else {
+                match fs::with(|fs| fs.remove_dir(path)) {
+                    Ok(()) => emit(format_args!("Removed directory {path}")),
+                    Err(err) => emit(format_args!("rmdir: {path}: {err}")),
+                }
+            }
+        }
+        "chmod" => match command.args.split_once(char::is_whitespace) {
+            Some((mode_text, path)) => {
+                let path = path.trim_start();
+                let mode = u16::from_str_radix(mode_text, 8)
+                    .ok()
+                    .filter(|mode| *mode <= gemini_fs::MODE_MASK);
+                match (mode, path.is_empty()) {
+                    (Some(mode), false) => match fs::with(|fs| fs.chmod(path, mode)) {
+                        Ok(()) => emit(format_args!("Changed mode of {path} to {mode:03o}")),
+                        Err(err) => emit(format_args!("chmod: {path}: {err}")),
+                    },
+                    _ => emit(format_args!(
+                        "Usage: chmod MODE PATH (octal mode, for example 644)"
+                    )),
+                }
+            }
+            None => emit(format_args!(
+                "Usage: chmod MODE PATH (octal mode, for example 644)"
+            )),
+        },
         other => emit(format_args!(
             "Unknown command: '{}'. Type 'help' for the list.",
             other

@@ -1,0 +1,11 @@
+[package]
+name = "gemini-ata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "GEMINI-OS ATA PIO driver (primary master, LBA28) with host-testable identify parsing"
+publish = false
+
+[dependencies]

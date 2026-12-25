@@ -1,11 +1,13 @@
-//! GEMINI-OS 0.3.0 kernel entry point.
+//! GEMINI-OS 0.4.0 kernel entry point.
 //!
 //! Bare-metal x86_64 kernel loaded by Limine (protocol base revision 6).
-//! Milestone 0.3 adds an interactive terminal: editable input line with cursor,
-//! in-memory command history, built-in commands and an editable console view.
-//! Milestone 0.2 provides memory management (bitmap PMM, own page tables for
-//! the heap, free-list heap), own GDT/TSS and IDT, PIC remapping, PIT timer,
-//! PS/2 keyboard on IRQ1 and the framebuffer text console.
+//! Milestone 0.4 adds disk storage: ATA PIO driver for the primary master,
+//! the GemFS v1 filesystem with permissions, and terminal file commands.
+//! Milestone 0.3 provides the interactive terminal (editable input line,
+//! history, built-in commands). Milestone 0.2 provides memory management
+//! (bitmap PMM, own page tables for the heap, free-list heap), own GDT/TSS and
+//! IDT, PIC remapping, PIT timer, PS/2 keyboard on IRQ1 and the framebuffer
+//! text console.
 
 #![no_std]
 #![no_main]
@@ -18,6 +20,8 @@ mod bootlog;
 mod bootui;
 mod console;
 mod console_fb;
+mod disk;
+mod fs;
 mod heap;
 mod input;
 mod limine;
@@ -305,6 +309,17 @@ pub extern "C" fn _start() -> ! {
         ));
     } else {
         log.warn(format_args!("Keyboard: PS/2 enable did not get an ACK"));
+    }
+    match disk::init() {
+        Some(info) => log.ok(format_args!(
+            "Disk: ATA PIO primary master, {}, {} sectors ({} KiB)",
+            info.model(),
+            info.sectors,
+            u64::from(info.sectors) / 2
+        )),
+        None => log.info(format_args!(
+            "Disk: no ATA drive on primary master; filesystem commands unavailable"
+        )),
     }
     arch::x86_64::pic::unmask(0);
     arch::x86_64::pic::unmask(1);
