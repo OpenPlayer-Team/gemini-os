@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# Automated QEMU boot + keyboard test for GEMINI-OS 0.2.0 (x86_64, Limine).
+# Automated QEMU boot + interactive terminal test for GEMINI-OS 0.3.0 (x86_64).
 #
 # Usage:
 #   tests/boot_qemu.sh              # legacy BIOS boot (SeaBIOS)
 #   tests/boot_qemu.sh uefi         # UEFI boot (OVMF/EDK2 on Q35)
 #
 # The chosen ISO is booted headless and the serial log is captured under
-# build/logs/. Once GEMINI-OS:BOOT_OK appears, the test types "geminix" plus
-# Backspace and Enter through the QEMU monitor (PS/2 keyboard on IRQ1) and
-# expects the kernel serial log to show Console input: "gemini". Then 30
-# empty lines overflow the 45-row text grid to exercise scrolling and the
-# test types "ok" + Enter. Exit status 0 means every check passed.
+# build/logs/. Once GEMINI-OS:BOOT_OK appears, the test drives the PS/2
+# keyboard through the QEMU monitor (sendkey):
+#   1. "geminix" + Backspace + Enter      -> Console input "gemini" (unknown command)
+#   2. "hlp", Left, Left, "e" + Enter     -> left-arrow editing runs "help"
+#   3. "elp", Home, "h", End + Enter      -> Home/End run "help" again
+#   4. real commands: mem, echo alpha beta, ticks, uptime, version
+#   5. Up/Up/Down/Down history browsing, then "history"
+#   6. "clear" + help/mem/uptime, optional screendump
+#   7. 30 empty lines overflow the 45-row grid, then "ticks" still works
+# Exit status 0 means every check passed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -123,6 +128,42 @@ monitor_send() {
     exec 3>&-
 }
 
+# Send a list of QEMU key names (for example: type_keys h i ret).
+type_keys() {
+    local key
+    for key in "$@"; do
+        monitor_send "sendkey $key" || true
+        sleep 0.10
+    done
+}
+
+# Wait until a literal string appears in the serial log (up to KEY_TIMEOUT).
+wait_log() {
+    local needle="$1"
+    local deadline=$((SECONDS + KEY_TIMEOUT))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if grep -aqF -- "$needle" "$LOG" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.15
+    done
+    return 1
+}
+
+# Wait until a literal string appears at least `expected` times in the log.
+wait_log_count() {
+    local needle="$1" expected="$2" found
+    local deadline=$((SECONDS + KEY_TIMEOUT))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        found=$(grep -acF -- "$needle" "$LOG" 2>/dev/null || true)
+        if [ "${found:-0}" -ge "$expected" ]; then
+            return 0
+        fi
+        sleep 0.15
+    done
+    return 1
+}
+
 echo "==> Booting $ISO in QEMU [${FW}] (timeout ${TIMEOUT}s, serial log: $LOG)"
 start_qemu
 
@@ -155,26 +196,76 @@ if [ "$boot_ok" -eq 0 ] && kill -0 "$QEMU_PID" 2>/dev/null; then
     fi
 fi
 
-# Keyboard test: type "geminix", erase the last char with Backspace, Enter.
 keyboard_ok=0
+edit_ok=0
+nav_ok=0
+commands_ok=0
+history_ok=0
+clear_ok=0
 scroll_ok=0
+
 if [ "$boot_ok" -eq 1 ]; then
     sleep 0.4
-    for key in g e m i n i x backspace ret; do
-        monitor_send "sendkey $key" || true
-        sleep 0.25
-    done
-    key_deadline=$((SECONDS + KEY_TIMEOUT))
-    while [ "$SECONDS" -lt "$key_deadline" ]; do
-        if grep -aqF -- 'Console input: "gemini"' "$LOG" 2>/dev/null; then
-            keyboard_ok=1
-            break
-        fi
-        sleep 0.2
-    done
 
-    # Optional screenshot of the console with the boot log and typed input.
-    if [ -n "${GEMINI_SCREENSHOT:-}" ] && [ "$keyboard_ok" -eq 1 ]; then
+    # 1. Backspace, Enter and unknown command.
+    type_keys g e m i n i x backspace ret
+    if wait_log 'Console input: "gemini"'; then
+        keyboard_ok=1
+    fi
+
+    # 2. Left arrow and insertion in the middle: "hlp" -> Left Left -> "e" -> "help".
+    type_keys h l p left left e ret
+    if wait_log_count '[terminal] Commands: help, mem' 1; then
+        edit_ok=1
+    fi
+
+    # 3. Home and End: "elp" -> Home -> "h" -> End -> "help".
+    type_keys e l p home h end ret
+    if wait_log_count '[terminal] Commands: help, mem' 2; then
+        nav_ok=1
+    fi
+
+    # 4. Real built-in commands and their output.
+    type_keys m e m ret
+    if wait_log '[terminal] Kernel heap: 256 KiB total'; then
+        commands_ok=1
+    fi
+    type_keys e c h o spc a l p h a spc b e t a ret
+    wait_log '[terminal] alpha beta' || commands_ok=0
+    type_keys t i c k s ret
+    wait_log '[terminal] Ticks: ' || commands_ok=0
+    type_keys u p t i m e ret
+    wait_log '[terminal] Uptime: ' || commands_ok=0
+    type_keys v e r s i o n ret
+    wait_log "[terminal] GEMINI-OS ${VERSION} (x86_64" || commands_ok=0
+
+    # 5. History: Up recalls the newest command (version) and runs it again.
+    type_keys up ret
+    if wait_log_count "[terminal] GEMINI-OS ${VERSION} (x86_64" 2; then
+        history_ok=1
+    fi
+    # Up (version), Up (uptime), Down (version), Down (empty draft), then "history".
+    # Stored entries: 1 gemini, 2 help, 3 mem, 4 echo alpha beta, 5 ticks,
+    # 6 uptime, 7 version, 8 history (the command is recorded before it runs;
+    # consecutive duplicates are not stored).
+    type_keys up up down down h i s t o r y ret
+    wait_log '[terminal] History: 8 entries (oldest first)' || history_ok=0
+    wait_log '4  echo alpha beta' || history_ok=0
+
+    # 6. clear + fresh commands on the empty screen.
+    type_keys c l e a r ret
+    if wait_log '[terminal] Screen cleared.'; then
+        clear_ok=1
+    fi
+    type_keys h e l p ret
+    wait_log_count '[terminal] Commands: help, mem' 3 || clear_ok=0
+    type_keys m e m ret
+    wait_log_count '[terminal] Physical memory: ' 2 || clear_ok=0
+    type_keys u p t i m e ret
+    wait_log_count '[terminal] Uptime: ' 2 || clear_ok=0
+
+    # Optional screenshot: header, help/mem/uptime output and fresh prompt.
+    if [ -n "${GEMINI_SCREENSHOT:-}" ] && [ "$clear_ok" -eq 1 ]; then
         case "$GEMINI_SCREENSHOT" in
             /*) shot="$GEMINI_SCREENSHOT" ;;
             *) shot="$ROOT/$GEMINI_SCREENSHOT" ;;
@@ -184,24 +275,15 @@ if [ "$boot_ok" -eq 1 ]; then
         sleep 0.8
     fi
 
-    if [ "$keyboard_ok" -eq 1 ]; then
-        # Scrolling test: 30 empty input lines overflow the 45-row grid.
-        for _ in $(seq 1 30); do
-            monitor_send "sendkey ret" || true
-            sleep 0.15
-        done
-        for key in o k ret; do
-            monitor_send "sendkey $key" || true
-            sleep 0.2
-        done
-        scroll_deadline=$((SECONDS + KEY_TIMEOUT))
-        while [ "$SECONDS" -lt "$scroll_deadline" ]; do
-            if grep -aqF -- 'Console input: "ok"' "$LOG" 2>/dev/null; then
-                scroll_ok=1
-                break
-            fi
-            sleep 0.2
-        done
+    # 7. Scrolling: 30 empty input lines overflow the 45-row grid; the next
+    # real command must still work and be logged.
+    for _ in $(seq 1 30); do
+        monitor_send "sendkey ret" || true
+        sleep 0.10
+    done
+    type_keys t i c k s ret
+    if wait_log_count '[terminal] Ticks: ' 2; then
+        scroll_ok=1
     fi
 fi
 
@@ -230,10 +312,10 @@ check_has_not() {
 }
 
 echo "==> Checking serial log"
-check_has "GEMINI-OS:BOOT_OK version=${VERSION} arch=x86_64 mode=console"
+check_has "GEMINI-OS:BOOT_OK version=${VERSION} arch=x86_64 mode=terminal"
 check_has "Limine handoff: Limine"
 check_has "protocol base revision 6"
-check_has "Kernel cmdline: gemini.mode=console"
+check_has "Kernel cmdline: gemini.mode=terminal"
 check_has "$EXPECT_FW"
 check_has "Serial COM1: 16550 UART, 115200 8N1, loopback passed"
 check_has "Framebuffer: "
@@ -254,19 +336,48 @@ check_has "Timer: PIT channel 0 at 100 Hz armed (divisor 11932)"
 check_has "Keyboard: PS/2 enabled on IRQ1, scancode set 1, ACK ok"
 check_has "Interrupts: IF=1, #BP (int3) self-test passed, iretq resumed kernel"
 check_has "Timer: tick self-test passed (10 IRQ0 ticks)"
+check_has "Terminal: line editor ready (max 69 chars, history 16 entries)"
 check_has "Kernel: GEMINI-OS ${VERSION} x86_64, interrupts active"
 check_has 'Console input: "gemini"'
-check_has 'Console input: "ok"'
+check_has "Unknown command: 'gemini'. Type 'help' for the list."
+check_has 'Console input: "help"'
+check_has "[terminal] Commands: help, mem, ticks, uptime, version, history, echo, clear"
+check_has "[terminal] Physical memory: "
+check_has "[terminal] Kernel heap: 256 KiB total, "
+check_has 'Console input: "echo alpha beta"'
+check_has "[terminal] alpha beta"
+check_has "[terminal] Ticks: "
+check_has "[terminal] Uptime: "
+check_has "[terminal] GEMINI-OS ${VERSION} (x86_64, bare-metal, no_std)"
+check_has "[terminal] History: 8 entries (oldest first)"
+check_has "4  echo alpha beta"
+check_has "[terminal] Screen cleared."
+check_has 'Console input: "history"'
 check_has_not "GEMINI-OS:PANIC"
 check_has_not "GEMINI-OS:BOOT_FAIL"
 check_has_not "WARN:"
 check_has_not "loopback FAILED"
 
 if [ "$keyboard_ok" -ne 1 ]; then
-    echo "  FAIL  keyboard input not observed within ${KEY_TIMEOUT}s"
+    echo "  FAIL  keyboard input (gemini) not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$edit_ok" -ne 1 ]; then
+    echo "  FAIL  left-arrow line editing (help) not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$nav_ok" -ne 1 ]; then
+    echo "  FAIL  Home/End line editing (help) not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$commands_ok" -ne 1 ]; then
+    echo "  FAIL  built-in command output not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$history_ok" -ne 1 ]; then
+    echo "  FAIL  history browsing not observed within ${KEY_TIMEOUT}s"
+fi
+if [ "$clear_ok" -ne 1 ]; then
+    echo "  FAIL  clear + fresh commands not observed within ${KEY_TIMEOUT}s"
 fi
 if [ "$scroll_ok" -ne 1 ]; then
-    echo "  FAIL  post-scroll input not observed within ${KEY_TIMEOUT}s"
+    echo "  FAIL  post-scroll command (ticks) not observed within ${KEY_TIMEOUT}s"
 fi
 if [ "$timed_out" -eq 1 ]; then
     echo "==> TIMEOUT: no BOOT_OK marker within ${TIMEOUT}s"
@@ -282,8 +393,10 @@ else
 fi
 echo "============================="
 
-if [ "$failures" -ne 0 ] || [ "$boot_ok" -ne 1 ] || [ "$keyboard_ok" -ne 1 ] || [ "$scroll_ok" -ne 1 ]; then
-    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_ok=$boot_ok, keyboard_ok=$keyboard_ok, scroll_ok=$scroll_ok, timed_out=$timed_out)"
+if [ "$failures" -ne 0 ] || [ "$boot_ok" -ne 1 ] || [ "$keyboard_ok" -ne 1 ] \
+    || [ "$edit_ok" -ne 1 ] || [ "$nav_ok" -ne 1 ] || [ "$commands_ok" -ne 1 ] \
+    || [ "$history_ok" -ne 1 ] || [ "$clear_ok" -ne 1 ] || [ "$scroll_ok" -ne 1 ]; then
+    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_ok=$boot_ok, keyboard_ok=$keyboard_ok, edit_ok=$edit_ok, nav_ok=$nav_ok, commands_ok=$commands_ok, history_ok=$history_ok, clear_ok=$clear_ok, scroll_ok=$scroll_ok, timed_out=$timed_out)"
     exit 1
 fi
-echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + scroll)"
+echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal)"
