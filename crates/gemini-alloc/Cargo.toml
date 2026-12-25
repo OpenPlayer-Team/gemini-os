@@ -1,0 +1,13 @@
+[package]
+name = "gemini-alloc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Free-list heap allocator for GEMINI-OS, testable on the host"
+publish = false
+
+[lib]
+name = "gemini_alloc"
+path = "src/lib.rs"

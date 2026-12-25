@@ -1,14 +1,17 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/gemini-alloc",
     "crates/gemini-memory",
     "drivers/framebuffer",
+    "drivers/keyboard-ps2",
+    "drivers/pit-8253",
     "drivers/serial-16550",
     "kernel",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["OpenPlayer Team"]

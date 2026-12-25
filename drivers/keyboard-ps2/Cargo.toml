@@ -1,0 +1,13 @@
+[package]
+name = "gemini-keyboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "PS/2 keyboard driver (i8042) and scancode set 1 decoder for GEMINI-OS"
+publish = false
+
+[lib]
+name = "gemini_keyboard"
+path = "src/lib.rs"

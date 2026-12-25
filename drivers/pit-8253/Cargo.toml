@@ -1,0 +1,13 @@
+[package]
+name = "gemini-pit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "8253/8254 PIT channel 0 timer driver for GEMINI-OS"
+publish = false
+
+[lib]
+name = "gemini_pit"
+path = "src/lib.rs"

@@ -1,24 +1,36 @@
-//! GEMINI-OS 0.1.0 kernel entry point.
+//! GEMINI-OS 0.2.0 kernel entry point.
 //!
-//! Bare-metal x86_64 kernel loaded by Limine (protocol base revision 6). The
-//! kernel initialises COM1, validates the boot handoff, builds a boot report
-//! from real bootloader data, renders it on the framebuffer and prints a
-//! machine-readable completion marker on the serial console.
+//! Bare-metal x86_64 kernel loaded by Limine (protocol base revision 6).
+//! Milestone 0.2 adds memory management (bitmap PMM, own page tables for the
+//! heap, free-list heap), own GDT/TSS and IDT, PIC remapping, PIT timer, PS/2
+//! keyboard on IRQ1 and a framebuffer text console with scrolling.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
+mod arch;
 mod bootlog;
 mod bootui;
 mod console;
+mod console_fb;
+mod heap;
+mod input;
 mod limine;
+mod memory;
+mod paging;
+mod pmm;
 mod sync;
+mod timer;
 
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
 
 use gemini_framebuffer::{Framebuffer, FramebufferConfig};
+use gemini_keyboard::KeyEvent;
+use gemini_memory::pmm::PAGE_SIZE;
 use gemini_memory::{MemoryAccumulator, MemoryRegion};
 use gemini_serial::DEFAULT_BAUD;
 
@@ -39,18 +51,58 @@ fn framebuffer() -> Option<Framebuffer> {
 /// Mask interrupts and halt forever.
 fn halt_forever() -> ! {
     loop {
-        // SAFETY: no IDT is installed in 0.1, so interrupts must stay masked.
-        // `hlt` parks the CPU until the next interrupt (NMI/SMI/reset).
+        // SAFETY: no return path; `cli` and `hlt` are valid in ring 0.
         unsafe {
             core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
         }
     }
 }
 
+/// Fixed-capacity line buffer for console input.
+struct InputLine {
+    bytes: [u8; 96],
+    len: usize,
+}
+
+impl InputLine {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 96],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, ch: char) -> bool {
+        if !ch.is_ascii() || self.len >= self.bytes.len() {
+            return false;
+        }
+        self.bytes[self.len] = ch as u8;
+        self.len += 1;
+        true
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        if self.len == 0 {
+            None
+        } else {
+            self.len -= 1;
+            Some(self.bytes[self.len])
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    // Limine enters with interrupts disabled. Keep them masked in 0.1 because
-    // GDT/IDT, timer and scheduler arrive in milestone 0.2.
+    // Limine enters with interrupts disabled. Keep them masked until the GDT,
+    // IDT, PIC, PIT and keyboard are ready (milestone 0.2).
     // SAFETY: `cli` is always valid in ring 0.
     unsafe {
         core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
@@ -140,8 +192,7 @@ pub extern "C" fn _start() -> ! {
                     screen = Some(fb);
                 }
                 Err(err) => log.warn(format_args!(
-                    "Framebuffer: unusable ({err}); mode {}x{} pitch {} bpp {} model {}",
-                    info.width, info.height, info.pitch, info.bpp, info.memory_model
+                    "Framebuffer: unusable ({err}); serial log only"
                 )),
             }
         }
@@ -150,14 +201,29 @@ pub extern "C" fn _start() -> ! {
         )),
     }
 
+    if let Some(fb) = screen {
+        // SAFETY: single boot CPU, no other access to FRAMEBUFFER exists yet.
+        unsafe {
+            *FRAMEBUFFER.get() = Some(fb);
+        }
+        console_fb::init(fb);
+        for entry in log.entries() {
+            console_fb::log_line(entry.level, entry.text.as_str());
+        }
+    }
+
     // Higher-half direct map.
     match limine::hhdm_offset() {
-        Some(offset) => log.ok(format_args!("HHDM: direct map offset 0x{offset:016x}")),
+        Some(offset) => {
+            paging::init(offset);
+            log.ok(format_args!("HHDM: direct map offset 0x{offset:016x}"));
+        }
         None => log.warn(format_args!("HHDM: offset not provided by the bootloader")),
     }
 
-    // Memory map summary.
-    match limine::memmap() {
+    // Memory map summary (also used by the PMM below).
+    let memmap = limine::memmap();
+    match memmap {
         Some(map) if map.raw_entry_count() > 0 => {
             let mut memory = MemoryAccumulator::new();
             for index in 0..map.capped_entry_count() {
@@ -187,25 +253,184 @@ pub extern "C" fn _start() -> ! {
         _ => log.warn(format_args!("Memory map: not provided by the bootloader")),
     }
 
-    log.ok(format_args!(
-        "Kernel: GEMINI-OS {VERSION} x86_64, panic handler active"
-    ));
-    log.info(format_args!(
-        "Interrupts: masked; IDT, timer and scheduler in milestone 0.2"
-    ));
-
-    if let Some(fb) = screen {
-        // SAFETY: single boot CPU, no other access to FRAMEBUFFER exists yet.
-        unsafe {
-            *FRAMEBUFFER.get() = Some(fb);
-        }
-        bootui::render(&fb, &log);
+    // Own GDT and TSS (interrupt stacks for #DF and NMI).
+    arch::x86_64::gdt::init();
+    let descriptors = arch::x86_64::gdt::loaded();
+    if descriptors.cs == arch::x86_64::KERNEL_CS
+        && descriptors.tr == arch::x86_64::gdt::TSS_SELECTOR
+    {
+        log.ok(format_args!(
+            "CPU: GDT loaded (CS=0x{:x}), TSS active (TR=0x{:x})",
+            descriptors.cs, descriptors.tr
+        ));
+    } else {
+        log.warn(format_args!(
+            "CPU: descriptor reload failed (CS=0x{:x}, TR=0x{:x})",
+            descriptors.cs, descriptors.tr
+        ));
     }
 
+    // Own IDT (exceptions 0..31, PIC IRQs 32..47) and PIC remap.
+    arch::x86_64::idt::init();
+    let (idt_base, idt_limit) = arch::x86_64::idt::loaded();
+    if idt_base == arch::x86_64::idt::base() && idt_limit == 256 * 16 - 1 {
+        log.ok(format_args!(
+            "CPU: IDT loaded (256 vectors, limit {idt_limit})"
+        ));
+    } else {
+        log.warn(format_args!(
+            "CPU: IDT check failed (base 0x{idt_base:016x}, limit {idt_limit})"
+        ));
+    }
+    arch::x86_64::pic::remap(arch::x86_64::pic::VECTOR_BASE);
+    log.ok(format_args!("PIC: 8259 remapped to vectors 32-47"));
+
+    // Physical memory manager from the Limine memory map.
+    match memmap {
+        Some(map) => match pmm::init(map) {
+            Some(stats) => {
+                let free_mib = stats.free_frames as u64 * PAGE_SIZE / (1024 * 1024);
+                log.ok(format_args!(
+                    "PMM: bitmap, {} of {} frames free ({} MiB)",
+                    stats.free_frames, stats.frame_count, free_mib
+                ));
+            }
+            None => log.warn(format_args!("PMM: no usable memory in the memory map")),
+        },
+        None => log.warn(format_args!("PMM: memory map unavailable")),
+    }
+
+    // Own page tables for the heap range + free-list heap + self-test.
+    match memory::setup_heap() {
+        Ok(report) => {
+            log.ok(format_args!(
+                "Paging: {} pages mapped at 0x{:016x} (own PT)",
+                report.pages, report.base
+            ));
+            log.ok(format_args!(
+                "Heap: {} KiB free-list, Vec/Box self-test OK (sum {}, leaked 0 B)",
+                report.bytes / 1024,
+                report.checksum
+            ));
+        }
+        Err(reason) => log.warn(format_args!("Heap: not available ({reason})")),
+    }
+
+    // Local APIC pass-through for PIC interrupts (needs the PMM and paging).
+    match arch::x86_64::apic::enable_pic_passthrough() {
+        Ok(0) => log.ok(format_args!(
+            "APIC: disabled, PIC INTR goes directly to CPU"
+        )),
+        Ok(value) => log.ok(format_args!(
+            "APIC: LINT0 ExtINT unmasked (0x{value:08x}) for PIC pass-through"
+        )),
+        Err(reason) => log.warn(format_args!("APIC: PIC pass-through failed ({reason})")),
+    }
+
+    // Timer and keyboard, then unmask IRQ0 and IRQ1.
+    match timer::init() {
+        Some(divisor) => log.ok(format_args!(
+            "Timer: PIT channel 0 at {} Hz armed (divisor {})",
+            timer::TIMER_HZ,
+            divisor
+        )),
+        None => log.warn(format_args!("Timer: PIT setup failed")),
+    }
+    if input::init() {
+        log.ok(format_args!(
+            "Keyboard: PS/2 enabled on IRQ1, scancode set 1, ACK ok"
+        ));
+    } else {
+        log.warn(format_args!("Keyboard: PS/2 enable did not get an ACK"));
+    }
+    arch::x86_64::pic::unmask(0);
+    arch::x86_64::pic::unmask(1);
+
+    // Interrupts on from here on.
+    // SAFETY: GDT, IDT, PIC and PIT are set up; the CPU can take IRQs.
+    unsafe {
+        core::arch::asm!("sti", options(nomem, nostack));
+    }
+    let irq_enabled = sync::interrupts_enabled();
+
+    // Controlled fault self-test: `int3` must trap and resume after iretq.
+    let before = arch::x86_64::idt::breakpoints();
+    // SAFETY: vector 3 is handled by the IDT and returns after `int3`.
+    unsafe {
+        core::arch::asm!("int3", options(nomem, nostack));
+    }
+    let after = arch::x86_64::idt::breakpoints();
+    if after == before + 1 && irq_enabled {
+        log.ok(format_args!(
+            "Interrupts: IF=1, #BP (int3) self-test passed, iretq resumed kernel"
+        ));
+    } else {
+        log.warn(format_args!(
+            "Interrupts: self-test failed (IF={}, {} -> {})",
+            irq_enabled, before, after
+        ));
+    }
+
+    // Timer self-test: wait for 10 PIT ticks (100 ms nominal).
+    let start_ticks = timer::ticks();
+    let mut spins: u64 = 0;
+    while timer::ticks().wrapping_sub(start_ticks) < 10 && spins < 400_000_000 {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    let elapsed = timer::ticks().wrapping_sub(start_ticks);
+    if elapsed >= 10 {
+        log.ok(format_args!(
+            "Timer: tick self-test passed ({} IRQ0 ticks)",
+            elapsed
+        ));
+    } else {
+        log.warn(format_args!(
+            "Timer: tick self-test FAILED ({} ticks in {} spins)",
+            elapsed, spins
+        ));
+    }
+
+    log.ok(format_args!(
+        "Kernel: GEMINI-OS {VERSION} x86_64, interrupts active"
+    ));
+
+    console_fb::prompt();
+    console_fb::redraw();
     console::println_fmt(format_args!(
         "GEMINI-OS:BOOT_OK version={VERSION} arch=x86_64 mode=console"
     ));
-    halt_forever();
+
+    // Interactive console loop: wake on IRQ0/IRQ1 and consume key events.
+    let mut line = InputLine::new();
+    loop {
+        // SAFETY: interrupts are enabled; hlt wakes on the next IRQ.
+        unsafe {
+            core::arch::asm!("sti; hlt", options(nomem, nostack));
+        }
+        while let Some(event) = input::pop() {
+            match event {
+                KeyEvent::Char(ch) => {
+                    if line.push(ch) {
+                        console_fb::type_char(ch);
+                    }
+                }
+                KeyEvent::Backspace => {
+                    if line.pop().is_some() {
+                        console_fb::erase_char();
+                    }
+                }
+                KeyEvent::Enter => {
+                    console::println_fmt(format_args!(
+                        "[gemini] Console input: \"{}\"",
+                        line.as_str()
+                    ));
+                    line.clear();
+                    console_fb::finish_line();
+                }
+            }
+        }
+    }
 }
 
 #[panic_handler]

@@ -15,6 +15,9 @@ test = false
 bench = false
 
 [dependencies]
+gemini-alloc = { path = "../crates/gemini-alloc" }
 gemini-framebuffer = { path = "../drivers/framebuffer" }
+gemini-keyboard = { path = "../drivers/keyboard-ps2" }
 gemini-memory = { path = "../crates/gemini-memory" }
+gemini-pit = { path = "../drivers/pit-8253" }
 gemini-serial = { path = "../drivers/serial-16550" }

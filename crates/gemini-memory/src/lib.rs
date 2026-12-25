@@ -7,6 +7,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod pmm;
+pub mod table;
+
 /// Region types defined by the Limine boot protocol (base revision 4+).
 pub const MEMMAP_USABLE: u32 = 0;
 pub const MEMMAP_RESERVED: u32 = 1;

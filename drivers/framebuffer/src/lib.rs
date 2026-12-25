@@ -12,9 +12,11 @@
 extern crate std;
 
 mod font;
+pub mod text;
 
 use core::fmt;
 use font::FONT;
+pub use text::{Cell, TextGrid};
 
 /// Width of one glyph cell in font pixels.
 pub const GLYPH_WIDTH: usize = 8;

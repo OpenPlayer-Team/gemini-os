@@ -1,14 +1,15 @@
 //! Boot report collected during kernel start-up.
 //!
-//! Every fact is printed to the serial console as it is recorded and kept in
-//! a fixed-size buffer for the framebuffer boot screen. No heap is needed.
+//! Every fact is printed to the serial console as it is recorded, kept in a
+//! fixed-size buffer for the framebuffer console replay and, once the console
+//! is active, appended to the text grid. No heap is needed.
 
 use core::fmt::{self, Write};
 
 use crate::console;
 
-/// Maximum number of lines kept for the framebuffer report.
-pub const MAX_ENTRIES: usize = 10;
+/// Maximum number of lines kept for the framebuffer replay.
+pub const MAX_ENTRIES: usize = 32;
 /// Maximum length of one report line in bytes (UTF-8).
 const LINE_CAPACITY: usize = 112;
 
@@ -117,6 +118,7 @@ impl BootLog {
         if self.len < MAX_ENTRIES {
             let mut text = FixedString::new();
             let _ = text.write_fmt(args);
+            crate::console_fb::log_line(level, text.as_str());
             self.entries[self.len] = LogEntry { level, text };
             self.len += 1;
         }
@@ -125,12 +127,5 @@ impl BootLog {
     /// Recorded lines in order.
     pub fn entries(&self) -> &[LogEntry] {
         &self.entries[..self.len]
-    }
-
-    /// True when at least one line has [`Level::Warn`].
-    pub fn has_warnings(&self) -> bool {
-        self.entries()
-            .iter()
-            .any(|entry| entry.level == Level::Warn)
     }
 }
