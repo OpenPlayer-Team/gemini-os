@@ -1,42 +1,39 @@
-# Test e risultati — 0.5.0 e 0.6-A1
+# Test e risultati — 0.5.0 + 0.6-A1
 
-Report della build **0.5.0** verificata il 25 dicembre 2026 in questo ambiente, con l'aggiunta della fase **0.6-A1** (processi Ring 3 e syscall). Tutti i numeri, gli hash e le righe di log qui riportati vengono dalle esecuzioni reali. Le voci non eseguite sono elencate in [Non eseguito](#non-eseguito).
+Report della build **0.5.0** con il lavoro **0.6-A1** (non rilasciato) verificato il 25 dicembre 2026 in questo ambiente. Tutti i numeri, gli hash e le righe di log qui riportati vengono dalle esecuzioni reali di questa build. Le voci non eseguite sono elencate in [Non eseguito](#non-eseguito).
 
-## 0.6-A1 — Processi Ring 3, scheduler, ELF loader, syscall (25 dicembre 2026)
+## 0.6-A1 — processi Ring 3, scheduler e syscall (verificato)
+
+Eseguito su WSL 2 con Ubuntu 24.04, Rust 1.101.0, target `x86_64-unknown-none`, QEMU 8.2.2 (TCG), Limine 12.12.0. La versione del workspace resta `0.5.0`: 0.6-A1 è una fase in corso, non una release.
 
 | Verifica | Comando | Esito |
 |---|---|---|
-| Formattazione | `cargo fmt --all --check` | Pulito |
-| Clippy host, kernel, user-selftest | `cargo clippy ... -- -D warnings` | Pulito (0 warning) |
-| Test host | `cargo test --workspace --exclude gemini-kernel --locked --offline` | **112 test superati**, 0 falliti |
-| Build kernel + ISO + ELF utente | `./scripts/build-iso.sh` | ISO 5.046.272 byte, SHA256 `153a4256d715921b49f6ee71fb76fcec07c1d8ca6e006a22a6ff79d9561379af`; `user-selftest.elf` 8.944 byte |
-| Test QEMU BIOS | `./tests/boot_qemu.sh` | **PASSED** [bios], 132 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace |
-| Test QEMU UEFI | `OVMF_CODE=... OVMF_VARS=... ./tests/boot_qemu.sh uefi` | **PASSED** [uefi], 132 controlli + tastiera + terminale + filesystem + networking + persistenza + ring-3 userspace |
+| Formattazione | `cargo fmt --all -- --check` | Pulito |
+| Test host | `cargo test --workspace --exclude gemini-kernel --locked --offline` | **123 test superati** (112 di 0.5 + 11 nuovi: 5 ABI + 6 parser ELF) |
+| Check kernel | `cargo check -p gemini-kernel --target x86_64-unknown-none` | Compila (0 errori) |
+| Build kernel + ISO + ELF utente | `./scripts/build-iso.sh` | ISO 5.052.416 byte, SHA256 `08cf0056…a906`; kernel 241.440 byte, entry `0xffffffff80009218`; `user-selftest` 10.488 byte, `user-fault` 8.896 byte |
+| Test QEMU BIOS | `./tests/boot_qemu.sh bios` | **PASSED [bios]**, 135 controlli + tastiera + terminale + filesystem + rete + persistenza |
+| Test QEMU UEFI | `./tests/boot_qemu.sh uefi` | **PASSED [uefi]**, 135 controlli + tastiera + terminale + filesystem + rete + persistenza |
 
-Righe reali del log seriale (bios):
+Marker 0.6-A1 osservati in entrambi i log seriali (`build/logs/qemu-boot.log`, `build/logs/qemu-boot-uefi.log`):
 
 ```text
-[gemini] User: selftest ELF 8944 bytes (/boot/user-selftest.elf), pid 1 and 2 ready
+[gemini] Module: selftest (10488 bytes)
+[gemini] Process: pid=1 label=selftest loaded as Ring 3 ELF
+[gemini] Module: fault (8896 bytes)
+[gemini] Process: pid=2 label=fault loaded as Ring 3 ELF
+[gemini] Scheduler: round-robin, quantum 2 ticks, 2 Ring 3 processes ready
+[user:1] hello from ring 3
+[user:1] selftest yielding done
+[user:1] exit code=42
+[user:2] fault test: invalid user access
+[user:2] fault vector=14 error=0x6 rip=0x400023; process terminated
 GEMINI-OS:BOOT_OK version=0.5.0 arch=x86_64 mode=terminal
-[user] user-selftest: hello from ring 3
-[gemini] User: pid 1 exited with code 42
-[gemini] User: pid 2 killed by CPU exception vector=14 error=0x5 rip=0x40001d
 ```
 
-Il PID 1 (`user_main` mode 0) esegue `SYS_GETPID` e `SYS_WRITE` e termina con `SYS_EXIT` 42. Il PID 2 (mode 1) legge un indirizzo del kernel (`0xffffffff80000000`) da Ring 3: la pagina supervisor-only genera `#PF` (vector 14, error code `0x5` = present, read, user); il kernel termina solo il PID 2 e il terminale resta attivo. Nuovi controlli in `tests/boot_qemu.sh`: riga `User: selftest ELF`, `/boot/user-selftest.elf), pid 1 and 2 ready`, `[user] user-selftest: hello from ring 3`, `User: pid 1 exited with code 42`, `User: pid 2 killed by CPU exception vector=14 error=0x5`, assenza di `user-selftest: FAIL isolation read returned`. Messaggio finale: `RESULT: QEMU boot test PASSED [bios|uefi] (0.5.0, x86_64, 132 checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace)`.
+Il processo `user-fault` esegue una scrittura volatile a `0xdead_beef_0000`: il #PF (vettore 14) termina solo quel processo, il kernel continua e il terminale resta utilizzabile (comandi e rete del test 0.5 passano anche con i due processi caricati). Nessun `GEMINI-OS:PANIC` nei log. I due ELF utente sono file separati nella ISO (`/boot/user-selftest.elf`, `/boot/user-fault.elf`), non linkati nel kernel. Il test QEMU usa un ritardo maggiore tra i `sendkey` (0,07/0,12 s) per evitare la perdita occasionale di un tasto sotto il carico dello scheduler.
 
-### Cosa copre 0.6-A1
-
-- Kernel task separato per il terminale; task utente con stack kernel statico da 16 KiB e stack utente da 32 KiB con guard page non mappata; PML4 proprio per ogni processo (kernel higher half copiato, pagine utente `FLAG_USER`).
-- Scheduler: task 0 (terminale) non preemptito; timer IRQ0 preempte i task utente con quantum di 2 tick (20 ms); `SYS_YIELD` e `int 0x81` per cedere il turno; processi terminati marcati `Unused`.
-- GDT con descrittori utente `0x28`/`0x30` (`USER_CS=0x2B`, `USER_DS=0x33`); `TSS.rsp0` aggiornato al cambio task; `EFER.NXE` attivo; pagine heap, MMIO e dati mappate con NX.
-- ELF64 loader: verifica magic, classe 64, `ET_EXEC`, macchina x86_64, entry point canonico, segmenti `PT_LOAD` non sovrapposti, `memsz >= filesz`, limiti di dimensione; copia segmenti e azzera BSS in pagine utente.
-- Syscall (`int 0x80`): `SYS_EXIT`, `SYS_WRITE` (fd 1/2, massimo 256 byte, buffer validato), `SYS_GETPID`, `SYS_YIELD`; numero sconosciuto → `ENOSYS`; puntatori utente validati con controllo di intervallo e presenza pagina.
-- Eccezioni in Ring 3: `on_user_exception` termina il processo con log `killed by CPU exception`, senza panico del kernel.
-
-Non ancora coperto da 0.6-A1: IPC/capability, socket API, `wait` tra processi, TLS, HTTP/1.1, JSON, servizio AI, RTC, CSPRNG. Restano da fare in 0.6-A2..A5 e 0.6-B.
-
-## Ambiente
+## Ambiente (0.5.0)
 
 - Linux x86_64 (container), Rust 1.101.0 (`rust-toolchain.toml`), target `x86_64-unknown-none`, `rustfmt`, `clippy`.
 - QEMU 8.2.2 (`qemu-system-x86_64`), SeaBIOS per il boot BIOS, OVMF 4M (`OVMF_CODE_4M.fd`, `OVMF_VARS_4M.fd`) per il boot UEFI.
@@ -214,7 +211,7 @@ RESULT: QEMU boot test PASSED [uefi] (0.5.0, x86_64, 126 checks + keyboard + ter
 - **TLS/HTTPS, IPv6, frammentazione IP, UDP applicativo, DHCP renew, DNS oltre A, `fetch` HTTP/1.0 oltre il caso semplice, TCP multi-connessione, firewall con stato/in uscita**: non implementati, quindi non testati.
 - **Comandi `fw remove`, errori di sintassi dei comandi rete, `ping`/`fetch` con nomi DNS, timeout ARP/DNS/DHCP, boot senza NIC, contemporaneità di client e server**: non coperti dal test QEMU (solo test host parziali di protocollo).
 - **QEMU con reti isolate/tap, più guest, inoltro UDP**: non testato.
-- **Desktop grafico**: non esiste ancora.
+- **Desktop grafico (0.7)**: desktop «Liquid Glass» in `kernel/src/desktop/` + `desktop.rs`; `tests/desktop_qemu.py` (via `tests/desktop_qemu.sh`) passa in QEMU BIOS: **30 screenshot**, 78 marker `DESKTOP_FRAME`, 16 eventi `DESKTOP_MOUSE`, 5 superfici app, tab Network/Storage del monitor, overlay launcher/impostazioni rapide/notifiche/calendario/About, massimizza/chiudi/sovrapposizione/minimizza, modalità move (`W`) e resize (`R`), effetti ridotti verificati (`mode=reduced`), mouse PS/2 (`Mouse: PS/2 enabled on IRQ12 ... ACK ok`, `DESKTOP_POINTER x=640 y=400`): click su pillola impostazioni rapide, riga 2 (orologio 24 ore), dock Settings, riga 3 (FPS), swatch accento Cyan, trascinamento della barra del titolo (`drag_end target=move` +36,+28), ridimensionamento dal grip (`drag_end target=resize` -48,-36), minimizza e chiudi Files; handoff al terminale (`DESKTOP_EXIT` → `BOOT_OK mode=terminal`) e `DESKTOP_STATS`. Misure QEMU TCG senza KVM: init wallpaper+cache blur 206,4 ms; frame 1 114,2 ms (sfondo 3,4 ms, finestre 81,0 ms con vetro 41,9 ms, ombre 5,6 ms, titolo 7,1 ms, contenuto 27,8 ms; barra superiore 14,6 ms; dock 7,9 ms; toast 3,3 ms); frame con una finestra 89,9–114,2 ms (~9–11 fps); 200–320 ms con 3+ finestre o animazioni live; sessione: 177 frame, media 322,1 ms, `fps_cap` 3–5, CPU GUI 54%, heap 0 B, PMM 127.060 frame liberi su 131.072. Nell'ultima esecuzione (host carico) la sessione ha misurato 292 frame, media 713,5 ms, 1–2 fps: i tempi variano molto con il carico del host, mentre la correttezza del test (30 screenshot, 78 marker, 16 eventi mouse) è stabile. **Non verificati:** UEFI stabile senza timeout estesi, VirtualBox, hardware reale, mouse fisico, persistenza impostazioni. Screenshot in `build/desktop-screenshots/` (30 PNG + PPM), log in `build/logs/qemu-desktop.log`. Il terminale non è un'app del desktop: dock, launcher e Settings non hanno voci Terminale; il tasto `T` resta la scorciatoia di uscita usata dal test di handoff.
 
 ## Come riprodurre
 

@@ -55,6 +55,9 @@ jobs:
       - name: QEMU boot test (UEFI)
         run: ./tests/boot_qemu.sh uefi
 
+      - name: QEMU desktop test
+        run: bash ./tests/desktop_qemu.sh
+
       - name: Show artifact manifest
         run: |
           cat build/gemini-os-*.manifest.txt

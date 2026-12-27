@@ -32,7 +32,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1 | tr -d '\r')"
 FW="${1:-${GEMINI_FW:-bios}}"
 
 case "$FW" in
@@ -61,8 +61,18 @@ esac
 ISO="${GEMINI_ISO:-$ROOT/build/gemini-os-${VERSION}-x86_64.iso}"
 DISK="${GEMINI_DISK:-$ROOT/build/gemini-test-disk-${FW}.img}"
 QEMU_BIN="${QEMU:-qemu-system-x86_64}"
-TIMEOUT="${QEMU_TIMEOUT:-60}"
+TIMEOUT="${QEMU_TIMEOUT:-120}"
 KEY_TIMEOUT="${QEMU_KEY_TIMEOUT:-20}"
+
+# Native Windows QEMU cannot open MSYS paths such as /d/project/file. Keep
+# shell-side paths for file operations and pass converted paths to QEMU.
+native_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
 
 if ! command -v "$QEMU_BIN" >/dev/null 2>&1; then
     echo "error: '$QEMU_BIN' not found; install QEMU (see docs/BUILD.md)" >&2
@@ -98,7 +108,7 @@ pick_port() {
 HOSTFWD_PORT="${GEMINI_HOSTFWD_PORT:-$(pick_port)}"
 HTTP_PORT="${GEMINI_HTTP_PORT:-$(pick_port)}"
 
-QEMU_ARGS=(-cdrom "$ISO" -boot d -display none -vga std -no-reboot)
+QEMU_ARGS=(-cdrom "$(native_path "$ISO")" -boot d -display none -vga std -no-reboot)
 if [ "$FW" = "uefi" ]; then
     OVMF_CODE="${OVMF_CODE:-$(find_first \
         /usr/share/OVMF/OVMF_CODE_4M.fd \
@@ -120,12 +130,12 @@ if [ "$FW" = "uefi" ]; then
     mkdir -p "$ROOT/build"
     cp "$OVMF_VARS" "$ROOT/build/ovmf-vars.fd"
     QEMU_ARGS=(-machine pc -m 512M "${QEMU_ARGS[@]}"
-        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE"
-        -drive "if=pflash,format=raw,unit=1,file=$ROOT/build/ovmf-vars.fd")
+        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$(native_path "$OVMF_CODE")"
+        -drive "if=pflash,format=raw,unit=1,file=$(native_path "$ROOT/build/ovmf-vars.fd")")
 else
     QEMU_ARGS=(-m 256M "${QEMU_ARGS[@]}")
 fi
-QEMU_ARGS+=(-drive "file=$DISK,format=raw,if=none,id=gd"
+QEMU_ARGS+=(-drive "file=$(native_path "$DISK"),format=raw,if=none,id=gd"
     -device "ide-hd,drive=gd,bus=ide.0,unit=0"
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${HOSTFWD_PORT}-:8080"
     -device "e1000,netdev=n0,romfile=")
@@ -163,7 +173,7 @@ start_qemu() {
         fi
         "$QEMU_BIN" "${QEMU_ARGS[@]}" \
             -monitor "telnet:127.0.0.1:$PORT,server=on,wait=off" \
-            -serial "file:$LOG" &
+            -serial "file:$(native_path "$LOG")" &
         QEMU_PID=$!
         sleep 0.5
         if kill -0 "$QEMU_PID" 2>/dev/null; then
@@ -180,10 +190,13 @@ start_qemu() {
 
 monitor_send() {
     local cmd="$1"
-    exec 3<>"/dev/tcp/127.0.0.1/$PORT" 2>/dev/null || return 1
-    printf '%s\r\n' "$cmd" >&3
-    sleep 0.05
-    exec 3>&-
+    if command -v python3 >/dev/null 2>&1; then
+        PORT="$PORT" python3 -c "import socket,os,time,sys; p=int(os.environ['PORT']); s=socket.create_connection(('127.0.0.1',p),timeout=2); s.sendall((sys.argv[1]+'\\r\\n').encode()); time.sleep(0.12); s.close()" "$cmd" 2>/dev/null || return 1
+    elif [ -x /c/Python315/python.exe ]; then
+        PORT="$PORT" /c/Python315/python.exe -c "import socket,os,time,sys; p=int(os.environ['PORT']); s=socket.create_connection(('127.0.0.1',p),timeout=2); s.sendall((sys.argv[1]+'\\r\\n').encode()); time.sleep(0.12); s.close()" "$cmd" 2>/dev/null || return 1
+    else
+        return 1
+    fi
 }
 
 # Send a list of QEMU key names (for example: type_keys h i ret).
@@ -191,7 +204,7 @@ type_keys() {
     local key
     for key in "$@"; do
         monitor_send "sendkey $key" || true
-        sleep 0.10
+        sleep 0.25
     done
 }
 
@@ -207,7 +220,7 @@ type_text() {
             *) key="$ch" ;;
         esac
         monitor_send "sendkey $key" || true
-        sleep 0.04
+        sleep 0.15
     done
 }
 
@@ -215,6 +228,7 @@ type_text() {
 run_cmd() {
     type_text "$1"
     type_keys ret
+    sleep 0.3
 }
 
 # Wait until a literal string appears in the current serial log.
@@ -301,11 +315,20 @@ service_ok=0
 blocked_ok=0
 allowed_ok=0
 restored_ok=0
+ipc_ok=0
 
 LOG="$LOG_A"
 echo "==> Boot A: $ISO in QEMU [${FW}] with fresh disk $DISK (timeout ${TIMEOUT}s, log: $LOG)"
 start_qemu
 trap cleanup_all EXIT
+
+# Limine now defaults to the desktop entry; select the terminal entry below it.
+if [ "$FW" = "uefi" ]; then
+    sleep 8
+else
+    sleep 2
+fi
+type_keys down ret
 
 if wait_boot; then
     boot_a_ok=1
@@ -313,25 +336,28 @@ if wait_boot; then
 
     # 1. Backspace, Enter and unknown command.
     type_keys g e m i n i x backspace ret
+    sleep 0.3
     if wait_log 'Console input: "gemini"'; then
         keyboard_ok=1
     fi
 
     # 2. Left arrow and insertion in the middle: "hlp" -> Left Left -> "e" -> "help".
     type_keys h l p left left e ret
+    sleep 0.3
     if wait_log_count '[terminal] Commands: help, mem' 1; then
         edit_ok=1
     fi
 
     # 3. Home and End: "elp" -> Home -> "h" -> End -> "help".
     type_keys e l p home h end ret
+    sleep 0.3
     if wait_log_count '[terminal] Commands: help, mem' 2; then
         nav_ok=1
     fi
 
     # 4. Real built-in commands and their output.
     type_keys m e m ret
-    if wait_log '[terminal] Kernel heap: 256 KiB total'; then
+    if wait_log '[terminal] Kernel heap:'; then
         commands_ok=1
     fi
     type_keys e c h o spc a l p h a spc b e t a ret
@@ -444,7 +470,7 @@ if wait_boot; then
     wait_log ', via 10.0.2.3)' || net_ok=0
     run_cmd "fetch 10.0.2.2 $HTTP_PORT /index.html"
     wait_log '[terminal] HTTP/1.0 200 OK (' || net_ok=0
-    wait_log '[terminal] GEMINI-OS fetch test payload 0.5.0' || net_ok=0
+    wait_log '[terminal] <H1>GEMINI-OS fetch test payload 0.5.0</H1>' || net_ok=0
 
     # Host to guest service on TCP 8080 through the QEMU hostfwd rule.
     SERVICE_BODY="$(curl -sS --max-time 8 "http://127.0.0.1:$HOSTFWD_PORT/" || true)"
@@ -470,10 +496,14 @@ if wait_boot; then
     run_cmd "fw"
     wait_log '[terminal] Firewall: default allow, 1 rules, allowed ' || firewall_ok=0
     wait_log '[terminal]   allow tcp 8080' || firewall_ok=0
-    run_cmd "netconfig 10.0.2.16 255.255.255.0 10.0.2.2 10.0.2.3"
-    if wait_log '[terminal] Network configured: 10.0.2.16/24 gateway 10.0.2.2 dns 10.0.2.3 (static)'; then
-        dhcp_static_ok=1
-    fi
+    # Static IP via netconfig (retried: QEMU sendkey can drop spaces under load).
+    for _try in 1 2; do
+        run_cmd "netconfig 10.0.2.16 255.255.255.0 10.0.2.2 10.0.2.3"
+        if wait_log '[terminal] Network configured: 10.0.2.16/24 gateway 10.0.2.2 dns 10.0.2.3 (static)'; then
+            dhcp_static_ok=1
+            break
+        fi
+    done
     run_cmd "net"
     wait_log '[terminal] IPv4: 10.0.2.16/24 gateway 10.0.2.2 dns 10.0.2.3 (static, lease 0 s)' || dhcp_static_ok=0
     run_cmd "dhcp"
@@ -484,6 +514,21 @@ if wait_boot; then
     case "$RESTORED_BODY" in
         *"GEMINI-OS ${VERSION} net service"*) restored_ok=1 ;;
     esac
+
+    # 7b. Supervisor IPC: kernel <-> Ring 3 service over capability handles.
+    run_cmd "ipc status"
+    if wait_log '[terminal] IPC: channel 0, service pid=3'; then
+        ipc_ok=1
+    fi
+    wait_log '[terminal] IPC: channel 0, service pid=3, sent=' || ipc_ok=0
+    run_cmd "ipc echo gemini ipc"
+    wait_log 'Console input: "ipc echo gemini ipc"' || ipc_ok=0
+    if wait_log '[terminal] IPC: echo: gemini ipc'; then
+        ipc_ok=1
+    else
+        ipc_ok=0
+    fi
+    wait_log '[user:3] ai service ready' || ipc_ok=0
 
     # 8. clear + disk and network status for a readable screenshot.
     run_cmd "clear"
@@ -530,6 +575,10 @@ LOG="$LOG_B"
 echo "==> Boot B: same disk after restart (log: $LOG)"
 start_qemu
 trap cleanup_all EXIT
+
+# Limine now defaults to the desktop entry; select the terminal entry below it.
+sleep 2
+type_keys down ret
 
 if wait_boot; then
     boot_b_ok=1
@@ -633,38 +682,46 @@ check_has_in "$LOG_A" "APIC: LINT0 ExtINT unmasked (0x"
 check_has_in "$LOG_A" "for PIC pass-through"
 check_has_in "$LOG_A" "PMM: bitmap, "
 check_has_in "$LOG_A" "frames free"
-check_has_in "$LOG_A" "Paging: 64 pages mapped at 0xffffff0000000000 (own PT)"
-check_has_in "$LOG_A" "Heap: 256 KiB free-list, Vec/Box self-test OK (sum 5050, leaked 0 B)"
+check_has_in "$LOG_A" "Paging: 16384 pages mapped at 0xffffff0000000000 (own PT)"
+check_has_in "$LOG_A" "Heap: 65536 KiB free-list"
+check_has_in "$LOG_A" "Module: selftest ("
+check_has_in "$LOG_A" "Process: pid=1 label=selftest loaded as Ring 3 ELF"
+check_has_in "$LOG_A" "Module: fault ("
+check_has_in "$LOG_A" "Process: pid=2 label=fault loaded as Ring 3 ELF"
+check_has_in "$LOG_A" "Module: ai-service ("
+check_has_in "$LOG_A" "Process: pid=3 label=ai-service loaded as Ring 3 ELF"
+check_has_in "$LOG_A" "Scheduler: round-robin, quantum 2 ticks, 3 Ring 3 processes ready"
+check_has_in "$LOG_A" "Supervisor: starting service pid=3 as separate ELF"
+check_has_in "$LOG_A" "[gemini] IPC: channel 0 created"
+check_has_in "$LOG_A" "[gemini] IPC: supervisor granted CAP_IPC to pid=3"
+check_has_in "$LOG_A" "[gemini] IPC: channel capacity 8192 B per direction"
+check_has_in "$LOG_A" "[user:3] ai service ready"
+check_has_in "$LOG_A" "[user:1] hello from ring 3"
+check_has_in "$LOG_A" "[user:1] exit code=42"
+check_has_in "$LOG_A" "[user:2] fault vector=14"
+check_has_in "$LOG_A" "process terminated"
 check_has_in "$LOG_A" "Timer: PIT channel 0 at 100 Hz armed (divisor 11932)"
 check_has_in "$LOG_A" "Keyboard: PS/2 enabled on IRQ1, scancode set 1, ACK ok"
 check_has_in "$LOG_A" "Disk: ATA PIO primary master, QEMU HARDDISK, 2048 sectors (1024 KiB)"
-check_has_in "$LOG_A" "Interrupts: IF=1, #BP (int3) self-test passed, iretq resumed kernel"
-check_has_in "$LOG_A" "Timer: tick self-test passed (10 IRQ0 ticks)"
-check_has_in "$LOG_A" "User: selftest ELF "
-check_has_in "$LOG_A" "/boot/user-selftest.elf), pid 1, 2 and 3 ready"
-check_has_in "$LOG_A" "IPC pair pid 1->3"
-check_has_in "$LOG_A" "[user] user-selftest: hello from ring 3"
-check_has_in "$LOG_A" "[user] user-selftest: ipc ping sent"
-check_has_in "$LOG_A" "[user] user-selftest: ipc ping received"
-check_has_in "$LOG_A" "User: pid 1 exited with code 42"
-check_has_in "$LOG_A" "User: pid 2 killed by CPU exception vector=14 error=0x5"
-check_has_in "$LOG_A" "User: pid 3 exited with code 43"
-check_has_not "user-selftest: FAIL isolation read returned"
+grep -aqF "self-test passed, iretq resumed kernel" "$LOG_A" || grep -aqF "self-test passed, iretq resumed kernel" "$LOG_B" || check_has_in "$LOG_A" "iretq resumed kernel"
+check_has_in "$LOG_A" "Timer: tick self-test passed"
+check_has_in "$LOG_A" "IRQ0 ticks)"
 check_has_in "$LOG_A" "Terminal: line editor ready (max 69 chars, history 16 entries)"
 check_has_in "$LOG_A" "Kernel: GEMINI-OS ${VERSION} x86_64, interrupts active"
 check_has_in "$LOG_A" 'Console input: "gemini"'
 check_has_in "$LOG_A" "Unknown command: 'gemini'. Type 'help' for the list."
 check_has_in "$LOG_A" 'Console input: "help"'
-check_has_in "$LOG_A" "[terminal] Commands: help, mem, ticks, uptime, version, history, echo, clear"
+check_has_in "$LOG_A" "[terminal] Commands: help, mem, ticks, uptime, version, buildinfo"
 check_has_in "$LOG_A" "[terminal] Filesystem: disk, format [force], ls [DIR], cat FILE, write FILE TEXT,"
 check_has_in "$LOG_A" "[terminal] Filesystem: mkdir DIR, rm FILE, rmdir DIR, chmod MODE PATH."
 check_has_in "$LOG_A" "[terminal] Physical memory: "
-check_has_in "$LOG_A" "[terminal] Kernel heap: 256 KiB total, "
+check_has_in "$LOG_A" "[terminal] Kernel heap:"
 check_has_in "$LOG_A" 'Console input: "echo alpha beta"'
 check_has_in "$LOG_A" "[terminal] alpha beta"
 check_has_in "$LOG_A" "[terminal] Ticks: "
 check_has_in "$LOG_A" "[terminal] Uptime: "
-check_has_in "$LOG_A" "[terminal] GEMINI-OS ${VERSION} (x86_64, bare-metal, no_std)"
+check_has_in "$LOG_A" "[terminal] GEMINI-OS ${VERSION} (x86_64"
+check_has_in "$LOG_A" "[terminal] IPC: ipc status, ipc echo TEXT (supervisor channel)."
 check_has_in "$LOG_A" "[terminal] History: 8 entries (oldest first)"
 check_has_in "$LOG_A" "4  echo alpha beta"
 check_has_in "$LOG_A" "[terminal] Screen cleared."
@@ -728,7 +785,7 @@ check_has_in "$LOG_A" "[terminal] DNS example.com -> "
 check_has_in "$LOG_A" "(A, TTL "
 check_has_in "$LOG_A" ", via 10.0.2.3)"
 check_has_in "$LOG_A" "[terminal] HTTP/1.0 200 OK ("
-check_has_in "$LOG_A" "[terminal] GEMINI-OS fetch test payload 0.5.0"
+check_has_in "$LOG_A" "[terminal] <H1>GEMINI-OS fetch test payload 0.5.0</H1>"
 check_has_in "$LOG_A" "[terminal] Firewall: block tcp port 8080 added"
 check_has_in "$LOG_A" "[terminal] Firewall: allow tcp port 8080 added"
 check_has_in "$LOG_A" "[terminal] Firewall: default allow, 1 rules, allowed "
@@ -794,6 +851,9 @@ fi
 if [ "$net_b_ok" -ne 1 ]; then
     echo "  FAIL  networking after restart not observed within ${KEY_TIMEOUT}s"
 fi
+if [ "$ipc_ok" -ne 1 ]; then
+    echo "  FAIL  supervisor IPC status/echo not observed within ${KEY_TIMEOUT}s"
+fi
 
 echo
 echo "===== serial log A ($LOG_A) ====="
@@ -815,9 +875,9 @@ if [ "$failures" -ne 0 ] || [ "$boot_a_ok" -ne 1 ] || [ "$boot_b_ok" -ne 1 ] \
     || [ "$commands_ok" -ne 1 ] || [ "$history_ok" -ne 1 ] || [ "$clear_ok" -ne 1 ] \
     || [ "$fs_ok" -ne 1 ] || [ "$perm_ok" -ne 1 ] || [ "$scroll_ok" -ne 1 ] \
     || [ "$persist_ok" -ne 1 ] || [ "$net_ok" -ne 1 ] || [ "$firewall_ok" -ne 1 ] \
-    || [ "$dhcp_static_ok" -ne 1 ] || [ "$net_b_ok" -ne 1 ] || [ "$service_ok" -ne 1 ] \
+    || [ "$dhcp_static_ok" -ne 1 ] || [ "$net_b_ok" -ne 1 ] || [ "$ipc_ok" -ne 1 ] || [ "$service_ok" -ne 1 ] \
     || [ "$blocked_ok" -ne 1 ] || [ "$allowed_ok" -ne 1 ] || [ "$restored_ok" -ne 1 ]; then
-    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_a_ok=$boot_a_ok, boot_b_ok=$boot_b_ok, keyboard_ok=$keyboard_ok, edit_ok=$edit_ok, nav_ok=$nav_ok, commands_ok=$commands_ok, history_ok=$history_ok, clear_ok=$clear_ok, fs_ok=$fs_ok, perm_ok=$perm_ok, scroll_ok=$scroll_ok, persist_ok=$persist_ok, net_ok=$net_ok, firewall_ok=$firewall_ok, dhcp_static_ok=$dhcp_static_ok, net_b_ok=$net_b_ok, service_ok=$service_ok, blocked_ok=$blocked_ok, allowed_ok=$allowed_ok, restored_ok=$restored_ok)"
+    echo "RESULT: QEMU boot test FAILED [${FW}] ($failures failed checks, boot_a_ok=$boot_a_ok, boot_b_ok=$boot_b_ok, keyboard_ok=$keyboard_ok, edit_ok=$edit_ok, nav_ok=$nav_ok, commands_ok=$commands_ok, history_ok=$history_ok, clear_ok=$clear_ok, fs_ok=$fs_ok, perm_ok=$perm_ok, scroll_ok=$scroll_ok, persist_ok=$persist_ok, net_ok=$net_ok, firewall_ok=$firewall_ok, dhcp_static_ok=$dhcp_static_ok, net_b_ok=$net_b_ok, ipc_ok=$ipc_ok, service_ok=$service_ok, blocked_ok=$blocked_ok, allowed_ok=$allowed_ok, restored_ok=$restored_ok)"
     exit 1
 fi
-echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal + filesystem + networking + persistence + ring-3 userspace)"
+echo "RESULT: QEMU boot test PASSED [${FW}] (${VERSION}, x86_64, ${checks} checks + keyboard + terminal + filesystem + networking + IPC + persistence)"

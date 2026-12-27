@@ -46,6 +46,14 @@ pub enum KeyEvent {
     Home,
     /// End.
     End,
+    /// Escape.
+    Escape,
+    /// Tab.
+    Tab,
+    /// Alt+Tab (window cycling).
+    AltTab,
+    /// Alt+F4 (close focused window).
+    AltF4,
 }
 
 /// Pure decoder for PS/2 scancode set 1 with Shift and Caps Lock state.
@@ -54,6 +62,7 @@ pub struct ScancodeDecoder {
     shift: bool,
     caps: bool,
     extended: bool,
+    alt: bool,
 }
 
 impl ScancodeDecoder {
@@ -63,6 +72,7 @@ impl ScancodeDecoder {
             shift: false,
             caps: false,
             extended: false,
+            alt: false,
         }
     }
 
@@ -82,8 +92,15 @@ impl ScancodeDecoder {
         let code = scancode & 0x7F;
         if self.extended {
             self.extended = false;
+            if code == 0x38 {
+                self.alt = !release;
+                return None;
+            }
             if release {
                 return None;
+            }
+            if self.alt && code == 0x0F {
+                return Some(KeyEvent::AltTab);
             }
             return match code {
                 0x1C => Some(KeyEvent::Enter),     // keypad Enter
@@ -110,10 +127,23 @@ impl ScancodeDecoder {
                 }
                 None
             }
+            0x38 => {
+                self.alt = !release;
+                None
+            }
             0x1C if !release => Some(KeyEvent::Enter),
             0x0E if !release => Some(KeyEvent::Backspace),
+            0x01 if !release => Some(KeyEvent::Escape),
+            0x0F if !release => {
+                if self.alt {
+                    Some(KeyEvent::AltTab)
+                } else {
+                    Some(KeyEvent::Tab)
+                }
+            }
+            0x3E if !release && self.alt => Some(KeyEvent::AltF4),
             // Key releases and control keys without text.
-            0x01 | 0x0F | 0x1D | 0x38 | 0x37 => None,
+            0x1D | 0x37 => None,
             _ if release => None,
             _ => {
                 let (normal, shifted) = scancode_to_ascii(code)?;
@@ -320,12 +350,21 @@ impl Ps2Keyboard {
 
     /// Read one scancode if the controller has a byte ready.
     pub fn try_read(&mut self) -> Option<u8> {
-        if self.status() & STATUS_OUTPUT_FULL != 0 {
-            // SAFETY: reading the i8042 data register.
-            Some(unsafe { inb(DATA_PORT) })
-        } else {
-            None
+        self.try_read_source().map(|(byte, _)| byte)
+    }
+
+    /// Read one controller byte together with its source.
+    ///
+    /// Returns `Some((byte, from_aux))` when the output buffer is full; the
+    /// flag is status bit 5 (set for bytes from the auxiliary mouse port).
+    pub fn try_read_source(&mut self) -> Option<(u8, bool)> {
+        let status = self.status();
+        if status & STATUS_OUTPUT_FULL == 0 {
+            return None;
         }
+        // SAFETY: reading the i8042 data register.
+        let byte = unsafe { inb(DATA_PORT) };
+        Some((byte, status & 0x20 != 0))
     }
 }
 
@@ -466,13 +505,13 @@ mod tests {
     #[test]
     fn unknown_and_control_codes_produce_nothing() {
         let mut decoder = ScancodeDecoder::new();
-        for code in [0x01u8, 0x0F, 0x1D, 0x38, 0x37, 0x41, 0x53, 0x7F] {
+        for code in [0x1Du8, 0x38, 0x37, 0x41, 0x53, 0x7F] {
             assert_eq!(decoder.feed(code), None, "code {code:#x}");
             assert_eq!(decoder.feed(code | 0x80), None);
         }
-        // Escape, Tab and F1 are pressed and released without events.
-        assert_eq!(press(&mut decoder, 0x01), None);
-        assert_eq!(press(&mut decoder, 0x0F), None);
+        // Escape and Tab produce dedicated events; F1 stays ignored.
+        assert_eq!(press(&mut decoder, 0x01), Some(KeyEvent::Escape));
+        assert_eq!(press(&mut decoder, 0x0F), Some(KeyEvent::Tab));
         assert_eq!(press(&mut decoder, 0x3B), None);
     }
 

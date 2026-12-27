@@ -8,9 +8,11 @@
 //! poll the NIC while they wait for replies.
 
 mod e1000;
+pub(crate) mod socket;
 
 use core::fmt::{self, Write as _};
 
+pub use gemini_net::Ipv4Addr;
 use gemini_net::arp::{self, ArpTable, OP_REPLY, OP_REQUEST};
 use gemini_net::dhcp::{self, DhcpMessage};
 use gemini_net::dns::{self, DnsAnswer};
@@ -20,7 +22,7 @@ use gemini_net::icmp;
 use gemini_net::ipv4::{self, DEFAULT_TTL, Ipv4Header};
 use gemini_net::tcp::{self, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, TcpSegment};
 use gemini_net::udp;
-use gemini_net::{BROADCAST_MAC, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, Ipv4Addr};
+use gemini_net::{BROADCAST_MAC, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP};
 
 use crate::bootlog::FixedString;
 use crate::pci;
@@ -401,7 +403,7 @@ struct ServerConn {
     last_tick: u64,
 }
 
-struct NetState {
+pub(crate) struct NetState {
     nic: e1000::E1000,
     mac: [u8; 6],
     config: NetConfig,
@@ -425,7 +427,7 @@ fn now() -> u64 {
     timer::ticks()
 }
 
-fn state_mut() -> Option<&'static mut NetState> {
+pub(crate) fn state_mut() -> Option<&'static mut NetState> {
     // SAFETY: single boot CPU; accesses happen in the boot path, the main
     // loop or terminal commands, never in an interrupt handler, and each
     // command releases its borrow before returning to the main loop.
@@ -1155,6 +1157,109 @@ impl NetState {
         true
     }
 
+    /// Initiate a TCP connection to `dst_ip:dst_port` from `src_port`.
+    /// Blocks until the connection is established or times out.
+    pub fn tcp_connect(&mut self, dst_ip: Ipv4Addr, dst_port: u16, src_port: u16) -> bool {
+        if !self.config.configured || dst_port == 0 {
+            return false;
+        }
+        let next_hop = self.next_hop(dst_ip);
+        let dst_mac = match self.resolve_arp(next_hop) {
+            Ok(mac) => mac,
+            Err(_) => return false,
+        };
+        let initial = self.next_initial_seq();
+
+        self.client.phase = ClientPhase::SynSent;
+        self.client.remote_ip = dst_ip;
+        self.client.remote_port = dst_port;
+        self.client.local_port = src_port;
+        self.client.our_seq = initial;
+        self.client.their_seq = 0;
+        self.client.data_len = 0;
+        self.client.syn_ack = false;
+        self.client.fin_received = false;
+        self.client.rst_received = false;
+        self.client.segments = 0;
+
+        self.send_tcp(
+            dst_ip,
+            dst_mac,
+            src_port,
+            dst_port,
+            initial,
+            0,
+            FLAG_SYN,
+            &[],
+        );
+        let deadline = now().wrapping_add(300);
+        let mut syn_deadline = now().wrapping_add(100);
+        let mut retransmits = 0u8;
+        loop {
+            self.poll_rx();
+            if self.client.rst_received {
+                self.client.phase = ClientPhase::Idle;
+                return false;
+            }
+            if self.client.syn_ack && self.client.phase != ClientPhase::SynSent {
+                return true;
+            }
+            if now() >= deadline {
+                self.client.phase = ClientPhase::Idle;
+                return false;
+            }
+            if now() >= syn_deadline && retransmits < 3 {
+                self.send_tcp(
+                    dst_ip,
+                    dst_mac,
+                    src_port,
+                    dst_port,
+                    initial,
+                    0,
+                    FLAG_SYN,
+                    &[],
+                );
+                retransmits += 1;
+                syn_deadline = now().wrapping_add(100);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Send `data` on the TCP client connection to `dst_ip:dst_port` from `src_port`.
+    /// Returns `true` when the segment was transmitted.
+    pub fn tcp_send(
+        &mut self,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        src_port: u16,
+        data: &[u8],
+    ) -> bool {
+        if !self.config.configured || data.is_empty() || data.len() > 1200 {
+            return false;
+        }
+        let dst_mac = self
+            .arp
+            .lookup(dst_ip)
+            .or_else(|| self.resolve_arp(self.next_hop(dst_ip)).ok())
+            .unwrap_or(BROADCAST_MAC);
+        let (seq, ack) = (self.client.our_seq, self.client.their_seq);
+        if !self.send_tcp(
+            dst_ip,
+            dst_mac,
+            src_port,
+            dst_port,
+            seq,
+            ack,
+            FLAG_PSH | FLAG_ACK,
+            data,
+        ) {
+            return false;
+        }
+        self.client.our_seq = seq.wrapping_add(data.len() as u32);
+        true
+    }
+
     fn handle_tcp(&mut self, header: &Ipv4Header, payload: &[u8], src_mac: [u8; 6]) {
         let Some(segment) = tcp::parse(header.src, header.dst, payload) else {
             return;
@@ -1229,6 +1334,7 @@ impl NetState {
                 self.client.their_seq = expected.wrapping_add(data.len() as u32);
                 self.client.segments = self.client.segments.wrapping_add(1);
                 need_ack = true;
+                crate::net::socket::deliver_to_socket(local_port, remote_port, data);
             } else if tcp::seq_before(segment.seq, expected) {
                 need_ack = true;
             }

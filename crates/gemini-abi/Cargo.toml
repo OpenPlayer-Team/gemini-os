@@ -1,11 +1,12 @@
 [package]
 name = "gemini-abi"
+description = "Shared GEMINI-OS kernel/userspace ABI constants"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "GEMINI-OS syscall ABI shared by the kernel and user processes"
 publish = false
 
-[dependencies]
+[lib]
+path = "src/lib.rs"

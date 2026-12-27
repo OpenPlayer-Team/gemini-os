@@ -1,741 +1,543 @@
-//! Minimal preemptive user processes, scheduler and syscalls (milestone 0.6-A1).
+//! Processes, preemptive scheduler and syscall entry points (0.6-A1/A2).
 //!
-//! Task 0 is the kernel terminal task. User tasks run in Ring 3 with their own
-//! PML4, kernel stack and user stack. User tasks are preempted by the PIT
-//! (IRQ0) and enter the kernel through `int 0x80`; the kernel task yields to
-//! runnable user tasks with `int 0x81` and is never asynchronously preempted.
-//!
-//! Context switches happen inside the interrupt dispatcher: `isr_common`
-//! passes the current interrupt frame and restores the frame pointer returned
-//! by the dispatcher (`rax`). Every switch writes CR3 and the TSS `rsp0`.
+//! The kernel is context 0. Ring 3 processes get their own PML4, kernel stack
+//! and saved interrupt frame. Preemption reuses the interrupt frame pushed by
+//! IRQ0: the outgoing context is saved there and the incoming one is written
+//! back before `iretq`, so no separate assembly switch is needed.
 
-pub mod elf;
-mod uaccess;
+mod spawn;
+pub(crate) mod uaccess;
 
-use core::arch::{asm, global_asm};
-use core::mem::size_of;
-use core::ptr;
-use core::slice;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use gemini_abi::{
-    EAGAIN, EFAULT, EINVAL, ENOSYS, SYS_EXIT, SYS_GETPID, SYS_IPC_RECV, SYS_IPC_SEND, SYS_IPC_WAIT,
-    SYS_WRITE, SYS_YIELD,
-};
-use gemini_memory::pmm::PAGE_SIZE;
+use gemini_abi::{MAX_CONTEXTS, MAX_IPC_HANDLES, USER_CS, USER_DS};
 
-use crate::arch::x86_64::KERNEL_CS;
-use crate::arch::x86_64::gdt::{self, KERNEL_DATA_SELECTOR, USER_CS, USER_DS};
+use crate::arch::x86_64::gdt;
 use crate::arch::x86_64::idt::InterruptFrame;
-use crate::sync::SyncUnsafeCell;
-use crate::{console, paging, pmm};
+use crate::ipc::Handle;
+use crate::net::socket;
+use crate::{console, ipc, paging, timer};
 
-/// Maximum number of tasks: slot 0 is the kernel terminal task.
-pub const MAX_TASKS: usize = 4;
-const KERNEL_STACK_SIZE: usize = 16 * 1024;
-const QUANTUM_TICKS: u32 = 2;
-/// Top of the user stack (grows down; a guard page below is left unmapped).
-pub const USER_STACK_TOP: u64 = 0x0000_7000_0000_0000;
-/// User stack size in 4 KiB pages (32 KiB).
-pub const USER_STACK_PAGES: usize = 8;
-const MAX_USER_WRITE: u64 = 512;
-const IPC_CHANNELS: usize = 4;
-const IPC_ENDPOINTS: usize = 8;
-const IPC_CAPACITY: usize = 8 * 1024;
-const IPC_HANDLE_NONE: u32 = u32::MAX;
+use uaccess::UserRanges;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TaskState {
-    Unused,
+/// Preemption quantum in PIT ticks (2 ticks at 100 Hz = 20 ms).
+pub const QUANTUM_TICKS: u64 = 2;
+
+/// Virtual window for per-process kernel stacks (PML4 slot 510, PDPT 12).
+pub const KSTACK_VIRT_BASE: u64 = paging::HEAP_VIRT_BASE + 0x3000_0000;
+/// Kernel stack size for one Ring 3 process.
+pub const KSTACK_SIZE: u64 = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Kernel,
     Ready,
     Running,
+    /// Not schedulable until IPC data arrives or the wait deadline expires.
     Blocked,
+    Zombie,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TaskKind {
-    Kernel,
-    User,
-}
-
-#[derive(Clone, Copy)]
-struct Task {
-    state: TaskState,
-    kind: TaskKind,
-    pid: u32,
-    pml4: u64,
-    frame_rsp: u64,
-    stack_top: u64,
-    quantum: u32,
-    ipc_handles: [u32; 4],
-}
-
-const EMPTY_TASK: Task = Task {
-    state: TaskState::Unused,
-    kind: TaskKind::Kernel,
-    pid: 0,
-    pml4: 0,
-    frame_rsp: 0,
-    stack_top: 0,
-    quantum: 0,
-    ipc_handles: [IPC_HANDLE_NONE; 4],
-};
-
-#[derive(Clone, Copy)]
-struct IpcEndpoint {
-    used: bool,
+#[derive(Debug, Clone, Copy)]
+struct Wait {
+    active: bool,
     channel: usize,
-    send: bool,
-    owner: u32,
+    endpoint: usize,
+    until_tick: u64,
 }
 
-const EMPTY_ENDPOINT: IpcEndpoint = IpcEndpoint {
-    used: false,
-    channel: 0,
-    send: false,
-    owner: 0,
-};
-
-#[derive(Clone, Copy)]
-struct IpcChannel {
-    used: bool,
-    buffer: [u8; IPC_CAPACITY],
-    read: usize,
-    write: usize,
-    len: usize,
-    waiting_pid: u32,
+impl Wait {
+    const NONE: Self = Self {
+        active: false,
+        channel: 0,
+        endpoint: 0,
+        until_tick: 0,
+    };
 }
 
-impl IpcChannel {
-    const fn empty() -> Self {
+#[derive(Debug, Clone, Copy)]
+struct Context {
+    frame: InterruptFrame,
+    cr3: u64,
+}
+
+impl Context {
+    fn from_frame(frame: &InterruptFrame) -> Self {
         Self {
-            used: false,
-            buffer: [0; IPC_CAPACITY],
-            read: 0,
-            write: 0,
-            len: 0,
-            waiting_pid: 0,
+            frame: *frame,
+            cr3: paging::read_cr3(),
         }
     }
 }
 
-static IPC_ENDPOINT_TABLE: SyncUnsafeCell<[IpcEndpoint; IPC_ENDPOINTS]> =
-    SyncUnsafeCell::new([EMPTY_ENDPOINT; IPC_ENDPOINTS]);
-static IPC_CHANNEL_TABLE: SyncUnsafeCell<[IpcChannel; IPC_CHANNELS]> =
-    SyncUnsafeCell::new([IpcChannel::empty(); IPC_CHANNELS]);
-
-static TASKS: SyncUnsafeCell<[Task; MAX_TASKS]> = SyncUnsafeCell::new([EMPTY_TASK; MAX_TASKS]);
-static KERNEL_STACKS: SyncUnsafeCell<[[u8; KERNEL_STACK_SIZE]; MAX_TASKS]> =
-    SyncUnsafeCell::new([[0; KERNEL_STACK_SIZE]; MAX_TASKS]);
-static CURRENT: SyncUnsafeCell<usize> = SyncUnsafeCell::new(usize::MAX);
-static NEXT_PID: SyncUnsafeCell<u32> = SyncUnsafeCell::new(1);
-static KERNEL_ENTRY: AtomicU64 = AtomicU64::new(0);
-
-global_asm!(
-    ".global gemini_resume_frame",
-    "gemini_resume_frame:",
-    "mov rsp, rdi",
-    "pop r15",
-    "pop r14",
-    "pop r13",
-    "pop r12",
-    "pop r11",
-    "pop r10",
-    "pop r9",
-    "pop r8",
-    "pop rbp",
-    "pop rdi",
-    "pop rsi",
-    "pop rdx",
-    "pop rcx",
-    "pop rbx",
-    "pop rax",
-    "add rsp, 16",
-    "iretq",
-    ".global gemini_kernel_task_stub",
-    "gemini_kernel_task_stub:",
-    "and rsp, -16",
-    "call gemini_kernel_task_bootstrap",
-    "ud2",
-);
-
-unsafe extern "C" {
-    fn gemini_resume_frame(frame: u64) -> !;
-    fn gemini_kernel_task_stub();
+#[derive(Debug, Clone, Copy)]
+struct Process {
+    pid: u64,
+    state: State,
+    ctx: Context,
+    kstack_top: u64,
+    ranges: UserRanges,
+    /// Capability bitmask checked by every privileged syscall.
+    caps: u64,
+    /// Process-local IPC handles (indices passed to `int 0x80`).
+    handles: [Option<Handle>; MAX_IPC_HANDLES],
+    wait: Wait,
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn gemini_kernel_task_bootstrap() -> ! {
-    let entry = KERNEL_ENTRY.load(Ordering::Relaxed);
-    if entry != 0 {
-        // SAFETY: the kernel stored the address of a valid `extern "C" fn() -> !`.
-        let func: extern "C" fn() -> ! = unsafe { core::mem::transmute(entry) };
-        func();
+static PROCS: crate::sync::SyncUnsafeCell<[Option<Process>; MAX_CONTEXTS]> =
+    crate::sync::SyncUnsafeCell::new([None, None, None, None]);
+static CURRENT: crate::sync::SyncUnsafeCell<usize> = crate::sync::SyncUnsafeCell::new(0);
+static SPAWNED: AtomicU64 = AtomicU64::new(0);
+static EXITS: AtomicU64 = AtomicU64::new(0);
+static FAULTS: AtomicU64 = AtomicU64::new(0);
+static SYSCALLS: AtomicU64 = AtomicU64::new(0);
+static SWITCHES: AtomicU64 = AtomicU64::new(0);
+static WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Install the kernel context (pid 0). Must run after the heap and paging are
+/// ready and before any user process is spawned.
+pub fn init() {
+    let kernel = Process {
+        pid: 0,
+        state: State::Kernel,
+        ctx: Context {
+            frame: InterruptFrame::EMPTY,
+            cr3: paging::current_pml4(),
+        },
+        kstack_top: 0,
+        ranges: UserRanges {
+            image_start: 0,
+            image_end: 0,
+            stack_start: 0,
+            stack_end: 0,
+        },
+        caps: u64::MAX,
+        handles: [None; MAX_IPC_HANDLES],
+        wait: Wait::NONE,
+    };
+    // SAFETY: boot CPU, interrupts disabled; no process exists yet.
+    unsafe {
+        *PROCS.get() = [Some(kernel), None, None, None];
+        *CURRENT.get() = 0;
     }
-    loop {
-        // SAFETY: fallback idle loop; `cli; hlt` is valid in Ring 0.
-        unsafe {
-            asm!("cli; hlt", options(nomem, nostack, preserves_flags));
-        }
-    }
+    ipc::init();
+}
+
+/// Load a user ELF from a Limine module. Returns the assigned PID.
+pub fn spawn(bytes: &'static [u8]) -> Result<u64, &'static str> {
+    spawn::spawn(bytes)
+}
+
+/// Number of successfully loaded Ring 3 processes.
+#[allow(dead_code)]
+pub fn spawned() -> u64 {
+    SPAWNED.load(Ordering::Relaxed)
+}
+
+/// PID currently owning the CPU (0 = kernel context).
+pub fn current_pid() -> u64 {
+    // SAFETY: single CPU; the value is a plain usize written atomically enough
+    // for diagnostics (all writes happen with interrupts disabled).
+    let index = unsafe { *CURRENT.get() };
+    process(index).map_or(0, |p| p.pid)
+}
+
+/// Counter tuple for the boot report and automated tests: (exits, faults,
+/// syscalls, context switches).
+#[allow(dead_code)]
+pub fn counters() -> (u64, u64, u64, u64) {
+    (
+        EXITS.load(Ordering::Relaxed),
+        FAULTS.load(Ordering::Relaxed),
+        SYSCALLS.load(Ordering::Relaxed),
+        SWITCHES.load(Ordering::Relaxed),
+    )
+}
+
+unsafe fn procs() -> &'static mut [Option<Process>; MAX_CONTEXTS] {
+    // SAFETY: callers run on the boot CPU with interrupts disabled.
+    unsafe { &mut *PROCS.get() }
+}
+
+fn process(index: usize) -> Option<&'static Process> {
+    // SAFETY: single CPU; reads happen in interrupt handlers or boot code.
+    unsafe { (*PROCS.get())[index].as_ref() }
 }
 
 fn current_index() -> usize {
-    // SAFETY: single CPU; read during interrupt-disabled paths.
+    // SAFETY: single CPU; see `process`.
     unsafe { *CURRENT.get() }
 }
 
-/// PML4 of the current task (kernel PML4 when no task is running).
-pub fn current_pml4() -> u64 {
-    let index = current_index();
-    if index >= MAX_TASKS {
-        return paging::kernel_cr3();
-    }
-    // SAFETY: single CPU; index checked above.
-    let pml4 = unsafe { (*TASKS.get())[index].pml4 };
-    if pml4 == 0 {
-        paging::kernel_cr3()
-    } else {
-        pml4
-    }
-}
-
-fn stack_top(index: usize) -> u64 {
-    let stacks = KERNEL_STACKS.get();
-    // SAFETY: index < MAX_TASKS at every call site.
-    let base = unsafe { (&mut (*stacks)[index] as *mut [u8; KERNEL_STACK_SIZE]) as u64 };
-    (base + KERNEL_STACK_SIZE as u64) & !0xF
-}
-
-fn push_initial_frame(top: u64, user: bool, entry: u64, arg: u64, user_rsp: u64) -> u64 {
-    let frame_addr = top - size_of::<InterruptFrame>() as u64;
-    // SAFETY: frame_addr lies inside the task's kernel stack and is 16-byte
-    // aligned; the frame is consumed by iretq when the task resumes.
-    let frame = unsafe { &mut *(frame_addr as *mut InterruptFrame) };
-    *frame = InterruptFrame {
-        r15: 0,
-        r14: 0,
-        r13: 0,
-        r12: 0,
-        r11: 0,
-        r10: 0,
-        r9: 0,
-        r8: 0,
-        rbp: 0,
-        rdi: arg,
-        rsi: 0,
-        rdx: 0,
-        rcx: 0,
-        rbx: 0,
-        rax: 0,
-        vector: 0,
-        error_code: 0,
-        rip: entry,
-        cs: if user {
-            u64::from(USER_CS)
-        } else {
-            u64::from(KERNEL_CS)
-        },
-        rflags: 0x202,
-        // In long mode iretq always pops RSP and SS, even for Ring 0 frames.
-        rsp: if user { user_rsp } else { top - 16 },
-        ss: if user {
-            u64::from(USER_DS)
-        } else {
-            u64::from(KERNEL_DATA_SELECTOR)
-        },
-    };
-    frame_addr
-}
-
-/// Start the kernel terminal task (slot 0) and enter the scheduler.
-///
-/// Never returns: task 0 runs `entry` on its own kernel stack and yields to
-/// user tasks with `int 0x81`.
-pub fn start_terminal(entry: extern "C" fn() -> !) -> ! {
-    KERNEL_ENTRY.store(entry as usize as u64, Ordering::Relaxed);
-    // SAFETY: disable interrupts while building the first task frame.
-    unsafe {
-        asm!("cli", options(nomem, nostack, preserves_flags));
-    }
-    let top = stack_top(0);
-    let stub = gemini_kernel_task_stub as *const () as usize as u64;
-    let frame_addr = push_initial_frame(top, false, stub, 0, 0);
-    // SAFETY: single CPU, interrupts disabled; slot 0 is unused.
-    unsafe {
-        (*TASKS.get())[0] = Task {
-            state: TaskState::Running,
-            kind: TaskKind::Kernel,
-            pid: 0,
-            pml4: paging::kernel_cr3(),
-            frame_rsp: frame_addr,
-            stack_top: top,
-            quantum: u32::MAX,
-            ipc_handles: [IPC_HANDLE_NONE; 4],
-        };
-        *CURRENT.get() = 0;
-    }
-    gdt::set_kernel_stack(top);
-    // SAFETY: fresh interrupt frame with kernel CS and IF=1; does not return.
-    unsafe { gemini_resume_frame(frame_addr) }
-}
-
-/// Queue a user process from an ELF64 image. `arg` is passed in `rdi` at the
-/// entry point. Returns the new process id.
-pub fn spawn_user(elf_bytes: &[u8], arg: u64) -> Result<u32, &'static str> {
-    let slot = (1..MAX_TASKS)
-        .find(|&index| unsafe { (*TASKS.get())[index].state == TaskState::Unused })
-        .ok_or("no free task slot")?;
-    let pml4 = paging::new_user_address_space().map_err(|_| "cannot create address space")?;
-    let entry = match elf::load(pml4, elf_bytes) {
-        Ok(entry) => entry,
-        Err(reason) => {
-            paging::destroy_user_address_space(pml4);
-            return Err(reason);
-        }
-    };
-    if let Err(reason) = map_user_stack(pml4) {
-        paging::destroy_user_address_space(pml4);
-        return Err(reason);
-    }
-    let top = stack_top(slot);
-    let frame_addr = push_initial_frame(top, true, entry, arg, USER_STACK_TOP);
-    let pid = unsafe {
-        let value = *NEXT_PID.get();
-        *NEXT_PID.get() = value + 1;
-        value
-    };
-    // SAFETY: single CPU; slot is unused and only the scheduler may run it.
-    unsafe {
-        (*TASKS.get())[slot] = Task {
-            state: TaskState::Ready,
-            kind: TaskKind::User,
-            pid,
-            pml4,
-            frame_rsp: frame_addr,
-            stack_top: top,
-            quantum: QUANTUM_TICKS,
-            ipc_handles: [IPC_HANDLE_NONE; 4],
-        };
-    }
-    Ok(pid)
-}
-
-/// Create a one-way IPC pair and assign its send/receive endpoints to two
-/// user processes. The sender and receiver each receive handle 0.
-pub fn create_ipc_pair(sender_pid: u32, receiver_pid: u32) -> Result<(), &'static str> {
-    let channel =
-        (0..IPC_CHANNELS).find(|&index| unsafe { !(*IPC_CHANNEL_TABLE.get())[index].used });
-    let channel = channel.ok_or("no free IPC channel")?;
-    let endpoint_slots = unsafe { &mut *IPC_ENDPOINT_TABLE.get() };
-    let send_endpoint = (0..IPC_ENDPOINTS).find(|&index| !endpoint_slots[index].used);
-    let send_endpoint = send_endpoint.ok_or("no free IPC endpoint")?;
-    let recv_endpoint =
-        (send_endpoint + 1..IPC_ENDPOINTS).find(|&index| !endpoint_slots[index].used);
-    let recv_endpoint = recv_endpoint.ok_or("no free IPC endpoint")?;
-
-    // SAFETY: single CPU, interrupt-disabled setup called by the kernel task.
-    unsafe {
-        (*IPC_CHANNEL_TABLE.get())[channel] = IpcChannel {
-            used: true,
-            buffer: [0; IPC_CAPACITY],
-            read: 0,
-            write: 0,
-            len: 0,
-            waiting_pid: 0,
-        };
-        endpoint_slots[send_endpoint] = IpcEndpoint {
-            used: true,
-            channel,
-            send: true,
-            owner: sender_pid,
-        };
-        endpoint_slots[recv_endpoint] = IpcEndpoint {
-            used: true,
-            channel,
-            send: false,
-            owner: receiver_pid,
-        };
-    }
-
-    let tasks = unsafe { &mut *TASKS.get() };
-    let mut assigned = 0;
-    for task in &mut tasks[1..] {
-        if task.pid == sender_pid || task.pid == receiver_pid {
-            task.ipc_handles[0] = if task.pid == sender_pid {
-                send_endpoint as u32
-            } else {
-                recv_endpoint as u32
-            };
-            assigned += 1;
+fn next_runnable(from: usize) -> usize {
+    for step in 1..=MAX_CONTEXTS {
+        let index = (from + step) % MAX_CONTEXTS;
+        if let Some(p) = process(index) {
+            if matches!(p.state, State::Kernel | State::Ready) {
+                return index;
+            }
         }
     }
-    if assigned != 2 {
-        return Err("IPC process not found");
-    }
-    Ok(())
+    from
 }
 
-fn task_index_by_pid(pid: u32) -> Option<usize> {
-    (1..MAX_TASKS).find(|&index| unsafe { (*TASKS.get())[index].pid == pid })
+fn write_frame(ctx: &Context, frame: &mut InterruptFrame, user: bool) {
+    let source = &ctx.frame;
+    frame.r15 = source.r15;
+    frame.r14 = source.r14;
+    frame.r13 = source.r13;
+    frame.r12 = source.r12;
+    frame.r11 = source.r11;
+    frame.r10 = source.r10;
+    frame.r9 = source.r9;
+    frame.r8 = source.r8;
+    frame.rbp = source.rbp;
+    frame.rdi = source.rdi;
+    frame.rsi = source.rsi;
+    frame.rdx = source.rdx;
+    frame.rcx = source.rcx;
+    frame.rbx = source.rbx;
+    frame.rax = source.rax;
+    frame.rip = source.rip;
+    frame.cs = if user { USER_CS as u64 } else { 0x08 };
+    frame.rflags = source.rflags;
+    // In 64-bit mode IRETQ pops SS:RSP unconditionally, also for a return
+    // to Ring 0. Both slots are part of the CPU frame and must be restored.
+    frame.rsp = source.rsp;
+    frame.ss = if user { USER_DS as u64 } else { source.ss };
 }
 
-fn map_user_stack(pml4: u64) -> Result<(), &'static str> {
-    for index in 0..USER_STACK_PAGES {
-        let Some(frame) = pmm::alloc_frame() else {
-            return Err("out of memory");
-        };
-        let Some(alias) = paging::phys_to_virt(frame) else {
-            pmm::free_frame(frame);
-            return Err("HHDM unavailable");
-        };
-        // SAFETY: fresh 4 KiB frame accessible through the HHDM.
-        unsafe {
-            ptr::write_bytes(alias, 0, PAGE_SIZE as usize);
+/// Switch away from the context described by `frame` to the next runnable one.
+fn switch_from(frame: &mut InterruptFrame, terminate: bool) {
+    // SAFETY: syscall, timer and exception handlers run with interrupts
+    // masked; the process table is touched only from those paths.
+    let (next, cr3, kstack_top) = unsafe {
+        let procs = procs();
+        let index = *CURRENT.get();
+        let user = process(index).is_some_and(|p| p.pid != 0);
+        let saved = Context::from_frame(frame);
+        if let Some(p) = procs[index].as_mut() {
+            p.ctx = saved;
+            if terminate {
+                p.state = State::Zombie;
+            } else if user && p.state != State::Blocked {
+                p.state = State::Ready;
+            }
         }
-        let virt = USER_STACK_TOP - PAGE_SIZE * (index as u64 + 1);
-        if paging::map_user_page(pml4, virt, frame, true, false).is_err() {
-            pmm::free_frame(frame);
-            return Err("stack mapping failed");
-        }
-    }
-    Ok(())
-}
-
-/// Called from the kernel terminal task to give runnable user tasks a turn.
-/// Returns when no user task is runnable anymore or when the timer preempts
-/// the running user task back to task 0.
-pub fn yield_to_users() {
-    // SAFETY: vector 129 is a DPL 0 interrupt gate; registers are restored by
-    // the interrupt return path.
-    unsafe {
-        asm!("int 0x81");
-    }
-}
-
-fn pick_next(from: usize) -> Option<usize> {
-    for offset in 1..=MAX_TASKS {
-        let index = (from + offset) % MAX_TASKS;
-        // SAFETY: index < MAX_TASKS.
-        if unsafe { (*TASKS.get())[index].state == TaskState::Ready } {
-            return Some(index);
-        }
-    }
-    None
-}
-
-fn switch_to(next: usize, current_frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    let current = current_index();
-    // SAFETY: single CPU, interrupts disabled inside the dispatcher; indexes
-    // are below MAX_TASKS.
-    unsafe {
-        if current < MAX_TASKS {
-            (*TASKS.get())[current].frame_rsp = current_frame as u64;
-        }
-        let task = &mut (*TASKS.get())[next];
-        task.state = TaskState::Running;
-        task.quantum = QUANTUM_TICKS;
-        let pml4 = task.pml4;
-        let top = task.stack_top;
-        let rsp = task.frame_rsp as *mut InterruptFrame;
+        let next = next_runnable(index);
+        let p = procs[next].unwrap();
         *CURRENT.get() = next;
-        paging::write_cr3(pml4);
-        gdt::set_kernel_stack(top);
-        rsp
-    }
-}
-
-/// Finish the current user task and switch to the next runnable task.
-fn finish_task(current: usize, frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    // SAFETY: single CPU, interrupts disabled.
-    let (pml4, kind) = unsafe {
-        let task = &mut (*TASKS.get())[current];
-        let values = (task.pml4, task.kind);
-        task.state = TaskState::Unused;
-        task.pml4 = 0;
-        task.frame_rsp = 0;
-        values
+        let user = p.pid != 0;
+        if user && p.state == State::Ready {
+            procs[next].as_mut().unwrap().state = State::Running;
+        }
+        (next, p.ctx.cr3, p.kstack_top)
     };
-    if kind == TaskKind::User && pml4 != 0 {
-        paging::destroy_user_address_space(pml4);
+    let user = next != 0;
+    if user {
+        gdt::set_rsp0(kstack_top);
+    } else {
+        // No Ring 3 interrupt is in flight on the kernel context.
+        gdt::set_rsp0(0);
     }
-    let next = pick_next(current).unwrap_or(0);
-    switch_to(next, frame)
+    paging::load_pml4(cr3);
+    let ctx = process(next).unwrap().ctx;
+    write_frame(&ctx, frame, user);
+    SWITCHES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Timer preemption among user tasks. Task 0 is never preempted by the timer.
-pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    let current = current_index();
-    if current == 0 || current >= MAX_TASKS {
-        return frame;
+/// Called from IRQ0 every timer tick; switches contexts every
+/// [`QUANTUM_TICKS`] ticks.
+pub fn on_timer(frame: &mut InterruptFrame) {
+    wake_blocked(timer::ticks());
+    if timer::ticks() % QUANTUM_TICKS != 0 {
+        return;
     }
-    // SAFETY: single CPU, interrupts disabled.
+    switch_from(frame, false);
+}
+
+/// Wake a process blocked on `endpoint` when a message is queued for it.
+pub fn wake_endpoint(channel: usize, endpoint: usize) {
+    // SAFETY: single CPU; called from syscalls with interrupts masked.
+    let procs = unsafe { procs() };
+    for p in procs.iter_mut().flatten() {
+        if p.state == State::Blocked
+            && p.wait.active
+            && p.wait.channel == channel
+            && p.wait.endpoint == endpoint
+        {
+            p.state = State::Ready;
+            p.wait = Wait::NONE;
+            WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn wake_blocked(now: u64) {
+    // SAFETY: called from IRQ0 with interrupts masked.
+    let procs = unsafe { procs() };
+    for p in procs.iter_mut().flatten() {
+        if p.state == State::Blocked && p.wait.active {
+            let arrived = ipc::has_message(p.wait.channel, p.wait.endpoint);
+            if arrived || now.wrapping_sub(p.wait.until_tick) < u64::MAX / 2 {
+                p.state = State::Ready;
+                p.wait = Wait::NONE;
+                if arrived {
+                    WAKES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+/// Mark the current Ring 3 process as blocked on an IPC endpoint.
+pub fn block_on(channel: usize, endpoint: usize, timeout_ms: u64) {
+    let ticks = u64::from(timer::TIMER_HZ) * timeout_ms / 1000;
+    // SAFETY: syscall path, interrupts masked; single CPU.
+    if let Some(p) = unsafe { procs()[current_index()].as_mut() } {
+        if p.pid != 0 {
+            p.state = State::Blocked;
+            p.wait = Wait {
+                active: true,
+                channel,
+                endpoint,
+                until_tick: timer::ticks().wrapping_add(ticks.max(1)),
+            };
+        }
+    }
+}
+
+/// Capability mask of the currently running context.
+pub fn current_caps() -> u64 {
+    process(current_index()).map_or(0, |p| p.caps)
+}
+
+/// Process-local IPC handle of the currently running context.
+pub fn current_handle(index: usize) -> Option<Handle> {
+    process(current_index()).and_then(|p| p.handles.get(index).copied().flatten())
+}
+
+/// User pointer ranges of the current process (`None` for the kernel context).
+pub fn current_user_ranges() -> Option<UserRanges> {
+    process(current_index())
+        .filter(|p| p.pid != 0)
+        .map(|p| p.ranges)
+}
+
+/// Copy bytes from an already validated user pointer into a kernel buffer.
+pub fn copy_user_bytes(ptr: u64, len: usize, dst: &mut [u8]) -> bool {
+    let Some(ranges) = current_user_ranges() else {
+        return false;
+    };
+    uaccess::copy_from_user(&ranges, ptr, len, dst)
+}
+
+/// Copy kernel bytes into an already validated user buffer.
+pub fn write_user_bytes(ptr: u64, src: &[u8]) {
+    // SAFETY: caller validated the whole slice with `UserRanges::contains`
+    // in the current process address space.
     unsafe {
-        let task = &mut (*TASKS.get())[current];
-        if task.kind != TaskKind::User || task.state != TaskState::Running {
-            return frame;
-        }
-        if task.quantum > 0 {
-            task.quantum -= 1;
-        }
-        if task.quantum > 0 {
-            return frame;
-        }
-        task.state = TaskState::Ready;
-        task.quantum = QUANTUM_TICKS;
+        core::ptr::copy_nonoverlapping(src.as_ptr(), ptr as *mut u8, src.len());
     }
-    match pick_next(current) {
-        Some(next) => switch_to(next, frame),
-        None => {
-            // SAFETY: single CPU.
-            unsafe {
-                (*TASKS.get())[current].state = TaskState::Running;
-            }
-            frame
+}
+
+/// Grant a process-local IPC handle. Returns its index.
+pub fn grant_handle(pid: u64, channel: usize, endpoint: usize, perms: u8) -> Option<usize> {
+    // SAFETY: supervisor runs on the boot CPU before interrupts are enabled.
+    let procs = unsafe { procs() };
+    let index = procs.iter().position(|p| p.is_some_and(|p| p.pid == pid))?;
+    let p = procs[index].as_mut()?;
+    let slot = p.handles.iter().position(|h| h.is_none())?;
+    p.handles[slot] = Some(Handle {
+        channel: channel as u8,
+        endpoint: endpoint as u8,
+        perms,
+    });
+    Some(slot)
+}
+
+/// Set the capability mask of a process (only widening is allowed).
+pub fn set_caps(pid: u64, caps: u64) {
+    // SAFETY: supervisor runs on the boot CPU before interrupts are enabled.
+    let procs = unsafe { procs() };
+    if let Some(p) = procs.iter_mut().flatten().find(|p| p.pid == pid) {
+        p.caps |= caps;
+    }
+}
+
+/// Close a process-local IPC handle.
+pub fn close_handle(index: usize) {
+    // SAFETY: syscall path, interrupts masked; single CPU.
+    if let Some(p) = unsafe { procs()[current_index()].as_mut() } {
+        if index < MAX_IPC_HANDLES {
+            p.handles[index] = None;
         }
     }
 }
 
-/// Kernel yield gate `int 0x81`: task 0 gives control to a ready user task.
-pub fn on_yield(frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    if current_index() != 0 {
-        return frame;
+/// Voluntary reschedule from `sys_yield`.
+pub fn on_yield(frame: &mut InterruptFrame) {
+    switch_from(frame, false);
+}
+
+/// Handle `int 0x80` from Ring 3. Unknown syscalls return `ENOSYS` and never
+/// touch the supplied pointers.
+pub fn on_syscall(frame: &mut InterruptFrame) {
+    SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    if frame.cs & 3 != 3 {
+        return;
     }
-    match pick_next(0) {
-        Some(next) => {
-            // SAFETY: single CPU, interrupts disabled.
-            unsafe {
-                (*TASKS.get())[0].state = TaskState::Ready;
-            }
-            switch_to(next, frame)
+    // The CPU already pushed the address after `int 0x80`; do not skip any
+    // instruction here.
+    let number = frame.rax;
+    let pid = current_pid();
+    match gemini_abi::Syscall::try_from(number) {
+        Ok(gemini_abi::Syscall::Exit) => {
+            let code = frame.rdi as i64;
+            EXITS.fetch_add(1, Ordering::Relaxed);
+            console::println_fmt(format_args!("[user:{pid}] exit code={code}"));
+            switch_from(frame, true);
         }
-        None => frame,
+        Ok(gemini_abi::Syscall::Write) => {
+            let fd = frame.rdi;
+            let ptr = frame.rsi;
+            let len = frame.rdx as usize;
+            if fd != gemini_abi::FD_STDOUT {
+                frame.rax = gemini_abi::EINVAL as u64;
+                return;
+            }
+            if len > gemini_abi::MAX_WRITE_LEN {
+                frame.rax = gemini_abi::E2BIG as u64;
+                return;
+            }
+            let mut buffer = [0u8; gemini_abi::MAX_WRITE_LEN];
+            let ranges = process(current_index()).map_or(
+                UserRanges {
+                    image_start: 0,
+                    image_end: 0,
+                    stack_start: 0,
+                    stack_end: 0,
+                },
+                |p| p.ranges,
+            );
+            if !uaccess::copy_from_user(&ranges, ptr, len, &mut buffer) {
+                frame.rax = gemini_abi::EFAULT as u64;
+                return;
+            }
+            match core::str::from_utf8(&buffer[..len]) {
+                Ok(text) => {
+                    console::write_fmt(format_args!("[user:{pid}] "));
+                    console::write_str(text);
+                }
+                Err(_) => frame.rax = gemini_abi::EINVAL as u64,
+            }
+            if frame.rax != gemini_abi::EINVAL as u64 {
+                frame.rax = len as u64;
+            }
+        }
+        Ok(gemini_abi::Syscall::GetPid) => frame.rax = pid,
+        Ok(gemini_abi::Syscall::Yield) => {
+            on_yield(frame);
+            frame.rax = 0;
+        }
+        Ok(gemini_abi::Syscall::IpcSend) => {
+            frame.rax = match ipc::syscall_send(frame.rdi as usize, frame.rsi, frame.rdx as usize) {
+                Ok(size) => size as u64,
+                Err(error) => error as u64,
+            };
+        }
+        Ok(gemini_abi::Syscall::IpcRecv) => {
+            frame.rax = match ipc::syscall_recv(
+                frame.rdi as usize,
+                frame.rsi,
+                frame.rdx as usize,
+                false,
+                0,
+            ) {
+                Ok(size) => size as u64,
+                Err(error) => error as u64,
+            };
+        }
+        Ok(gemini_abi::Syscall::IpcWait) => {
+            frame.rax = match ipc::syscall_recv(
+                frame.rdi as usize,
+                frame.rsi,
+                frame.rdx as usize,
+                true,
+                frame.r10,
+            ) {
+                Ok(size) => size as u64,
+                Err(error) => error as u64,
+            };
+        }
+        Ok(gemini_abi::Syscall::IpcClose) => {
+            frame.rax = match ipc::close(frame.rdi as usize) {
+                Ok(()) => 0,
+                Err(error) => error as u64,
+            };
+        }
+        Ok(gemini_abi::Syscall::Socket) => {
+            let domain = frame.rdi as u16;
+            let stype = frame.rsi as u16;
+            let protocol = frame.rdx as u16;
+            frame.rax = socket::sys_socket(pid, domain, stype, protocol) as u64;
+        }
+        Ok(gemini_abi::Syscall::Connect) => {
+            let fd = frame.rdi;
+            let ip_bits = frame.rsi as u32;
+            let ip = crate::net::Ipv4Addr([
+                (ip_bits >> 24) as u8,
+                (ip_bits >> 16) as u8,
+                (ip_bits >> 8) as u8,
+                ip_bits as u8,
+            ]);
+            let port = frame.rdx as u16;
+            frame.rax = socket::sys_connect(pid, fd, ip, port) as u64;
+        }
+        Ok(gemini_abi::Syscall::Send) => {
+            let fd = frame.rdi;
+            let ptr = frame.rsi;
+            let len = frame.rdx as usize;
+            let mut buffer = [0u8; socket::MAX_SEND_LEN];
+            let ranges = process(current_index()).map_or(
+                UserRanges {
+                    image_start: 0,
+                    image_end: 0,
+                    stack_start: 0,
+                    stack_end: 0,
+                },
+                |p| p.ranges,
+            );
+            if len > socket::MAX_SEND_LEN
+                || !uaccess::copy_from_user(&ranges, ptr, len, &mut buffer)
+            {
+                frame.rax = gemini_abi::EFAULT as u64;
+            } else {
+                frame.rax = socket::sys_send(pid, fd, &buffer[..len]) as u64;
+            }
+        }
+        Ok(gemini_abi::Syscall::Recv) => {
+            let fd = frame.rdi;
+            let ptr = frame.rsi;
+            let max = frame.rdx as usize;
+            frame.rax = socket::sys_recv(pid, fd, ptr, max) as u64;
+        }
+        Ok(gemini_abi::Syscall::SocketClose) => {
+            let fd = frame.rdi;
+            frame.rax = socket::sys_socket_close(pid, fd) as u64;
+        }
+        Err(_) => frame.rax = gemini_abi::ENOSYS as u64,
     }
 }
 
-/// Syscall entry (`int 0x80`).
-pub fn on_syscall(frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    let current = current_index();
-    if current == 0 || current >= MAX_TASKS {
-        // SAFETY: a user gate reached without a user task is a kernel bug.
-        panic!("syscall outside a user task");
-    }
-    // SAFETY: frame and task are valid while interrupts are disabled.
-    let (number, a1, a2, a3, kind, state, pid) = unsafe {
-        let f = &*frame;
-        let task = &(*TASKS.get())[current];
-        (f.rax, f.rdi, f.rsi, f.rdx, task.kind, task.state, task.pid)
-    };
-    if kind != TaskKind::User || state != TaskState::Running {
-        // SAFETY: frame is writable; report ENOSYS for unexpected calls.
-        unsafe {
-            (*frame).rax = ENOSYS as u64;
-        }
-        return frame;
-    }
-    let result: i64 = match number {
-        SYS_EXIT => {
-            console::println_fmt(format_args!(
-                "[gemini] User: pid {pid} exited with code {}",
-                a1 as i64
-            ));
-            return finish_task(current, frame);
-        }
-        SYS_WRITE => sys_write(a1, a2, a3),
-        SYS_GETPID => i64::from(pid),
-        SYS_IPC_SEND => sys_ipc_send(current, a1, a2, a3),
-        SYS_IPC_RECV => return sys_ipc_recv(current, frame, a1, a2, a3),
-        SYS_IPC_WAIT => return sys_ipc_wait(current, frame, a1),
-        SYS_YIELD => {
-            // SAFETY: single CPU.
-            unsafe {
-                (*TASKS.get())[current].state = TaskState::Ready;
-                (*TASKS.get())[current].quantum = QUANTUM_TICKS;
-                (*frame).rax = 0;
-            }
-            if let Some(next) = pick_next(current) {
-                return switch_to(next, frame);
-            }
-            // SAFETY: single CPU.
-            unsafe {
-                (*TASKS.get())[current].state = TaskState::Running;
-            }
-            return frame;
-        }
-        _ => ENOSYS,
-    };
-    // SAFETY: frame is writable.
-    unsafe {
-        (*frame).rax = result as u64;
-    }
-    frame
-}
-
-fn ipc_endpoint(current: usize, handle: u64) -> Option<(usize, IpcEndpoint)> {
-    if handle as usize >= 4 {
-        return None;
-    }
-    let endpoint_index = unsafe { (*TASKS.get())[current].ipc_handles[handle as usize] };
-    if endpoint_index == IPC_HANDLE_NONE {
-        return None;
-    }
-    let endpoint = unsafe { (*IPC_ENDPOINT_TABLE.get())[endpoint_index as usize] };
-    if !endpoint.used {
-        return None;
-    }
-    Some((endpoint_index as usize, endpoint))
-}
-
-fn sys_ipc_send(current: usize, handle: u64, ptr: u64, len: u64) -> i64 {
-    let Some((_, endpoint)) = ipc_endpoint(current, handle) else {
-        return EINVAL;
-    };
-    if !endpoint.send || len == 0 || len > IPC_CAPACITY as u64 {
-        return EINVAL;
-    }
-    // SAFETY: only the current process address space is inspected.
-    let Some(bytes) = (unsafe { uaccess::copy_from_current(ptr, len) }) else {
-        return EFAULT;
-    };
-    // SAFETY: single CPU, interrupt-disabled kernel IPC path.
-    unsafe {
-        let channel = &mut (*IPC_CHANNEL_TABLE.get())[endpoint.channel];
-        if !channel.used || channel.len.saturating_add(bytes.len()) > IPC_CAPACITY {
-            return EAGAIN;
-        }
-        for &byte in bytes {
-            channel.buffer[channel.write] = byte;
-            channel.write = (channel.write + 1) % IPC_CAPACITY;
-            channel.len += 1;
-        }
-        if channel.waiting_pid != 0 {
-            let waiter = channel.waiting_pid;
-            channel.waiting_pid = 0;
-            if let Some(index) = task_index_by_pid(waiter) {
-                (*TASKS.get())[index].state = TaskState::Ready;
-            }
-        }
-    }
-    len as i64
-}
-
-fn sys_ipc_recv(
-    current: usize,
-    frame: *mut InterruptFrame,
-    handle: u64,
-    ptr: u64,
-    max_len: u64,
-) -> *mut InterruptFrame {
-    let Some((_, endpoint)) = ipc_endpoint(current, handle) else {
-        // SAFETY: frame is writable.
-        unsafe {
-            (*frame).rax = EINVAL as u64;
-        }
-        return frame;
-    };
-    if endpoint.send || max_len == 0 || max_len > IPC_CAPACITY as u64 {
-        unsafe {
-            (*frame).rax = EINVAL as u64;
-        }
-        return frame;
-    }
-    // SAFETY: single CPU, interrupt-disabled kernel IPC path.
-    unsafe {
-        let channel = &mut (*IPC_CHANNEL_TABLE.get())[endpoint.channel];
-        if channel.len == 0 {
-            channel.waiting_pid = endpoint.owner;
-            (*TASKS.get())[current].state = TaskState::Blocked;
-            (*frame).rax = 0;
-            if let Some(next) = pick_next(current) {
-                return switch_to(next, frame);
-            }
-            (*TASKS.get())[current].state = TaskState::Running;
-            return frame;
-        }
-        let count = channel.len.min(max_len as usize);
-        let mut bytes = [0u8; IPC_CAPACITY];
-        for byte in &mut bytes[..count] {
-            *byte = channel.buffer[channel.read];
-            channel.read = (channel.read + 1) % IPC_CAPACITY;
-        }
-        channel.len -= count;
-        // SAFETY: copy destination is validated before kernel memory access.
-        if !uaccess::copy_to_current(ptr, &bytes[..count]) {
-            (*frame).rax = EFAULT as u64;
-        } else {
-            (*frame).rax = count as u64;
-        }
-    }
-    frame
-}
-
-fn sys_ipc_wait(current: usize, frame: *mut InterruptFrame, handle: u64) -> *mut InterruptFrame {
-    let Some((_, endpoint)) = ipc_endpoint(current, handle) else {
-        unsafe {
-            (*frame).rax = EINVAL as u64;
-        }
-        return frame;
-    };
-    // SAFETY: single CPU, interrupt-disabled kernel IPC path.
-    unsafe {
-        let channel = &mut (*IPC_CHANNEL_TABLE.get())[endpoint.channel];
-        if channel.len == 0 {
-            channel.waiting_pid = endpoint.owner;
-            (*TASKS.get())[current].state = TaskState::Blocked;
-            (*frame).rax = 0;
-            if let Some(next) = pick_next(current) {
-                return switch_to(next, frame);
-            }
-            (*TASKS.get())[current].state = TaskState::Running;
-            return frame;
-        }
-        (*frame).rax = 0;
-    }
-    frame
-}
-
-fn sys_write(fd: u64, ptr: u64, len: u64) -> i64 {
-    if fd != 1 && fd != 2 {
-        return EINVAL;
-    }
-    if len > MAX_USER_WRITE {
-        return EINVAL;
-    }
-    if !uaccess::valid_current(ptr, len) {
-        return EFAULT;
-    }
-    // SAFETY: `uaccess` proved that [ptr, ptr + len) is user-mapped and the
-    // kernel runs in the current process address space.
-    let bytes = unsafe { slice::from_raw_parts(ptr as *const u8, len as usize) };
-    match core::str::from_utf8(bytes) {
-        Ok(text) => {
-            console::write_str("[user] ");
-            console::write_str(text);
-            if !text.ends_with('\n') {
-                console::write_str("\n");
-            }
-        }
-        Err(_) => {
-            console::write_str("[user] <binary>\n");
-        }
-    }
-    len as i64
-}
-
-/// Fault raised while the CPU was in Ring 3: kill only that process.
-pub fn on_user_exception(frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    let current = current_index();
-    if current == 0 || current >= MAX_TASKS {
-        panic!("user exception without a user task");
-    }
-    // SAFETY: frame and task are valid while interrupts are disabled.
-    let (pid, vector, error, rip) = unsafe {
-        let f = &*frame;
-        let task = &(*TASKS.get())[current];
-        (task.pid, f.vector, f.error_code, f.rip)
-    };
+/// A fault in Ring 3 terminates only the offending process. The kernel
+/// context is written back into the frame so `iretq` resumes the kernel.
+pub fn on_user_exception(frame: &mut InterruptFrame) {
+    let pid = current_pid();
+    FAULTS.fetch_add(1, Ordering::Relaxed);
     console::println_fmt(format_args!(
-        "[gemini] User: pid {pid} killed by CPU exception vector={vector} error=0x{error:x} rip=0x{rip:x}"
+        "[user:{pid}] fault vector={} error=0x{:x} rip=0x{:x}; process terminated",
+        frame.vector, frame.error_code, frame.rip
     ));
-    finish_task(current, frame)
+    switch_from(frame, true);
 }

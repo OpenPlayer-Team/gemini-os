@@ -7,13 +7,17 @@ members = [
     "crates/gemini-memory",
     "crates/gemini-net",
     "crates/gemini-shell",
+    "crates/gemini-update",
     "drivers/ata-pio",
     "drivers/e1000",
     "drivers/framebuffer",
     "drivers/keyboard-ps2",
+    "drivers/mouse-ps2",
     "drivers/pit-8253",
     "drivers/serial-16550",
     "kernel",
+    "services/user-selftest",
+    "services/ai-service",
 ]
 
 [workspace.package]

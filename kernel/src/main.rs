@@ -21,10 +21,13 @@ mod bootlog;
 mod bootui;
 mod console;
 mod console_fb;
+mod design;
+mod desktop;
 mod disk;
 mod fs;
 mod heap;
 mod input;
+mod ipc;
 mod limine;
 mod memory;
 mod net;
@@ -32,9 +35,11 @@ mod paging;
 mod pci;
 mod pmm;
 mod proc;
+mod rtc;
 mod sync;
 mod terminal;
 mod timer;
+mod ui;
 
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
@@ -51,6 +56,15 @@ use crate::sync::SyncUnsafeCell;
 
 /// Kernel version reported at boot.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Build metadata captured at compile time (see kernel/build.rs).
+const BUILD_COMMIT: &str = env!("GEMINI_BUILD_COMMIT");
+#[allow(dead_code)]
+const BUILD_COMMIT_FULL: &str = env!("GEMINI_BUILD_COMMIT_FULL");
+const BUILD_DATE: &str = env!("GEMINI_BUILD_DATE");
+const BUILD_PROFILE: &str = env!("GEMINI_BUILD_PROFILE");
+const BUILD_ARCH: &str = env!("GEMINI_BUILD_ARCH");
+const BUILD_TARGET: &str = env!("GEMINI_BUILD_TARGET");
 
 /// Framebuffer handle used by the panic handler. Set once during boot.
 static FRAMEBUFFER: SyncUnsafeCell<Option<Framebuffer>> = SyncUnsafeCell::new(None);
@@ -155,10 +169,11 @@ pub extern "C" fn _start() -> ! {
             match unsafe { Framebuffer::new(config) } {
                 Ok(fb) => {
                     log.ok(format_args!(
-                        "Framebuffer: {}x{}, pitch {}, 32 bpp RGB",
+                        "Framebuffer: {}x{}, pitch {}, 32 bpp RGB at 0x{:x}",
                         fb.width(),
                         fb.height(),
-                        fb.pitch()
+                        fb.pitch(),
+                        info.address as u64
                     ));
                     screen = Some(fb);
                 }
@@ -287,6 +302,51 @@ pub extern "C" fn _start() -> ! {
         Err(reason) => log.warn(format_args!("Heap: not available ({reason})")),
     }
 
+    // Ring 3 prerequisites: NX and the process table (0.6-A1).
+    paging::enable_nx();
+    proc::init();
+    let mut loaded_processes = 0u64;
+    let mut service_pid = 0u64;
+    if let Some(modules) = limine::modules() {
+        for index in 0..modules.count() {
+            let Some(module) = modules.module(index) else {
+                continue;
+            };
+            let label = module.label().unwrap_or("unknown");
+            log.info(format_args!("Module: {label} ({} bytes)", module.size));
+            match module.bytes() {
+                Some(bytes) => match proc::spawn(bytes) {
+                    Ok(pid) => {
+                        loaded_processes += 1;
+                        log.ok(format_args!(
+                            "Process: pid={pid} label={label} loaded as Ring 3 ELF"
+                        ));
+                        if label == "ai-service" {
+                            service_pid = pid;
+                        }
+                    }
+                    Err(reason) => {
+                        log.warn(format_args!("Process: {label} not started ({reason})"))
+                    }
+                },
+                None => log.warn(format_args!("Module: {label} has no readable data")),
+            }
+        }
+    }
+    log.ok(format_args!(
+        "Scheduler: round-robin, quantum {} ticks, {} Ring 3 processes ready",
+        proc::QUANTUM_TICKS,
+        loaded_processes
+    ));
+    if service_pid != 0 {
+        log.ok(format_args!(
+            "Supervisor: starting service pid={service_pid} as separate ELF"
+        ));
+        ipc::supervisor_start(service_pid);
+    } else {
+        log.warn(format_args!("Supervisor: ipc-service module missing"));
+    }
+
     // Local APIC pass-through for PIC interrupts (needs the PMM and paging).
     match arch::x86_64::apic::enable_pic_passthrough() {
         Ok(0) => log.ok(format_args!(
@@ -313,6 +373,15 @@ pub extern "C" fn _start() -> ! {
         ));
     } else {
         log.warn(format_args!("Keyboard: PS/2 enable did not get an ACK"));
+    }
+    if input::init_mouse() {
+        log.ok(format_args!(
+            "Mouse: PS/2 enabled on IRQ12, 3-byte packets, ACK ok"
+        ));
+    } else {
+        log.info(format_args!(
+            "Mouse: PS/2 not acknowledged; pointer stays disabled"
+        ));
     }
     match disk::init() {
         Some(info) => log.ok(format_args!(
@@ -346,6 +415,9 @@ pub extern "C" fn _start() -> ! {
     }
     arch::x86_64::pic::unmask(0);
     arch::x86_64::pic::unmask(1);
+    // IRQ12 (PS/2 mouse) arrives through the slave PIC cascade on IRQ2.
+    arch::x86_64::pic::unmask(2);
+    arch::x86_64::pic::unmask(12);
 
     // Interrupts on from here on.
     // SAFETY: GDT, IDT, PIC and PIT are set up; the CPU can take IRQs.
@@ -407,49 +479,6 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // Ring 3 self-test ELF provided as a Limine module (0.6-A1).
-    match limine::module(0) {
-        Some(file) => match file.bytes() {
-            Some(bytes) => {
-                let first = proc::spawn_user(bytes, 0);
-                let fault = proc::spawn_user(bytes, 1);
-                let ipc_receiver = proc::spawn_user(bytes, 2);
-                match (first, fault, ipc_receiver) {
-                    (Ok(pid1), Ok(pid2), Ok(pid3)) => {
-                        match proc::create_ipc_pair(pid1, pid3) {
-                            Ok(()) => log.ok(format_args!(
-                                "User: selftest ELF {} bytes ({}), pid {}, {} and {} ready; IPC pair pid {}->{}",
-                                bytes.len(),
-                                file.path().unwrap_or("module"),
-                                pid1,
-                                pid2,
-                                pid3,
-                                pid1,
-                                pid3
-                            )),
-                            Err(reason) => log.warn(format_args!(
-                                "User: IPC pair not created ({reason})"
-                            )),
-                        }
-                    }
-                    (first, fault, ipc_receiver) => log.warn(format_args!(
-                        "User: selftest not started ({:?}, {:?}, {:?})",
-                        first.err(),
-                        fault.err(),
-                        ipc_receiver.err()
-                    )),
-                }
-            }
-            None => log.warn(format_args!(
-                "User: module 0 has no usable bytes (address=0x{:x} size={} hhdm={:?})",
-                file.address,
-                file.size,
-                paging::hhdm()
-            )),
-        },
-        None => log.info(format_args!("User: no module provided by the bootloader")),
-    }
-
     log.ok(format_args!(
         "Terminal: line editor ready (max {} chars, history {} entries)",
         gemini_shell::LINE_MAX,
@@ -459,19 +488,61 @@ pub extern "C" fn _start() -> ! {
         "Kernel: GEMINI-OS {VERSION} x86_64, interrupts active"
     ));
 
+    // Boot policy: the graphical desktop is the default operating environment.
+    // The serial/terminal shell is only started when the kernel command line
+    // explicitly asks for it (`gemini.mode=terminal`), which is used for
+    // diagnostics and automated keyboard tests. Graphical failures never fall
+    // back to a terminal-first boot: a missing framebuffer logs a controlled
+    // recovery marker and stops, and a desktop session that ends is restarted.
+    let cmdline = limine::cmdline().unwrap_or("");
+    let mode = if cmdline.contains("gemini.mode=terminal") {
+        "terminal"
+    } else if cmdline.contains("gemini.mode=recovery") {
+        "recovery"
+    } else if cmdline.contains("gemini.mode=install") {
+        "install"
+    } else if cmdline.contains("gemini.mode=live-terminal") {
+        "live-terminal"
+    } else {
+        "desktop"
+    };
+    let terminal_mode = mode != "desktop";
+    if !terminal_mode {
+        let Some(fb) = framebuffer() else {
+            // Nothing can be drawn without a framebuffer: report on the
+            // serial line and stop instead of dropping into a text terminal.
+            console::println_fmt(format_args!(
+                "GEMINI-OS:GRAPHICS_FAIL reason=no_framebuffer recovery=halt"
+            ));
+            halt_forever();
+        };
+        if let Some(why) = desktop::graphics_preflight(&fb) {
+            console::println_fmt(format_args!(
+                "GEMINI-OS:GRAPHICS_FAIL reason={why} recovery=halt"
+            ));
+            bootui::render_panic(
+                &fb,
+                "Graphics initialisation failed: the framebuffer geometry is not usable.\nSerial log: GEMINI-OS:GRAPHICS_FAIL",
+            );
+            halt_forever();
+        }
+        loop {
+            console::println_fmt(format_args!("GEMINI-OS:DESKTOP_START version={VERSION}"));
+            desktop::run(fb);
+            console::println_fmt(format_args!(
+                "GEMINI-OS:DESKTOP_EXIT target=desktop_restart"
+            ));
+        }
+    }
+
     console_fb::print_line("Type 'help' for commands. Line editing and history are active.");
     console_fb::prompt();
     console_fb::redraw();
     console::println_fmt(format_args!(
-        "GEMINI-OS:BOOT_OK version={VERSION} arch=x86_64 mode=terminal"
+        "GEMINI-OS:BOOT_OK version={VERSION} arch=x86_64 mode={mode}"
     ));
 
-    proc::start_terminal(terminal_main)
-}
-
-/// Kernel terminal task: wakes on IRQ0/IRQ1, polls the NIC, gives runnable
-/// user processes a turn (`int 0x81`) and consumes key events.
-extern "C" fn terminal_main() -> ! {
+    // Interactive terminal loop: wake on IRQ0/IRQ1 and consume key events.
     let mut editor = LineEditor::new();
     loop {
         // SAFETY: interrupts are enabled; hlt wakes on the next IRQ.
@@ -479,7 +550,6 @@ extern "C" fn terminal_main() -> ! {
             core::arch::asm!("sti; hlt", options(nomem, nostack));
         }
         net::poll();
-        proc::yield_to_users();
         while let Some(event) = input::pop() {
             let redraw = match event {
                 KeyEvent::Char(ch) => editor.insert(ch),
@@ -491,6 +561,7 @@ extern "C" fn terminal_main() -> ! {
                 KeyEvent::End => editor.move_end(),
                 KeyEvent::Up => editor.history_prev(),
                 KeyEvent::Down => editor.history_next(),
+                KeyEvent::Escape | KeyEvent::Tab | KeyEvent::AltTab | KeyEvent::AltF4 => false,
                 KeyEvent::Enter => {
                     let submitted = editor.accept();
                     console::println_fmt(format_args!(
@@ -504,6 +575,24 @@ extern "C" fn terminal_main() -> ! {
                             console_fb::redraw();
                         }
                         terminal::Outcome::Clear => console_fb::clear_screen(),
+                        terminal::Outcome::Desktop => {
+                            if let Some(fb) = framebuffer() {
+                                console::println_fmt(format_args!(
+                                    "GEMINI-OS:DESKTOP_START version={VERSION}"
+                                ));
+                                desktop::run(fb);
+                                console::println_fmt(format_args!(
+                                    "GEMINI-OS:DESKTOP_EXIT target=terminal"
+                                ));
+                            } else {
+                                console_fb::print_line("Desktop unavailable: no framebuffer.");
+                            }
+                            console_fb::print_line(
+                                "Type 'help' for commands. Line editing and history are active.",
+                            );
+                            console_fb::prompt();
+                            console_fb::redraw();
+                        }
                     }
                     false
                 }

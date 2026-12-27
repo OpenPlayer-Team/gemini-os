@@ -50,7 +50,7 @@ const CMD_WRITE_SECTORS: u8 = 0x30;
 const CMD_FLUSH_CACHE: u8 = 0xE7;
 const CMD_IDENTIFY: u8 = 0xEC;
 /// Upper bound of status polls before a command is declared timed out.
-const POLL_LIMIT: u32 = 2_000_000;
+const POLL_LIMIT: u32 = 20_000_000;
 
 /// Errors reported by the ATA driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

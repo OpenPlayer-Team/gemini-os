@@ -1,0 +1,15 @@
+[package]
+name = "gemini-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "GEMINI-OS update manifest format, hash and signature verification (no_std)"
+publish = false
+
+[lib]
+name = "gemini_update"
+path = "src/lib.rs"
+
+[dependencies]

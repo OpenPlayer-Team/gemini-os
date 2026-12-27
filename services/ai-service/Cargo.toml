@@ -1,0 +1,18 @@
+[package]
+name = "gemini-ai-service"
+description = "Ring 3 AI service (0.6-A2 separate ELF): blocking IPC over the supervisor capability channel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ai-service"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+gemini-abi = { path = "../../crates/gemini-abi" }

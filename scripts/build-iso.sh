@@ -11,9 +11,7 @@ LIMINE_SHA256="112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30"
 LIMINE_URL="https://github.com/Limine-Bootloader/Limine/releases/download/v${LIMINE_VERSION}/limine-binary.tar.xz"
 
 TARGET="x86_64-unknown-none"
-SELFTEST_DIR="$ROOT/services/user-selftest"
-USER_TARGET_DIR="$ROOT/build/user-target"
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
 if [ -z "$VERSION" ]; then
     echo "error: cannot read workspace version from Cargo.toml" >&2
     exit 1
@@ -54,30 +52,29 @@ fi
 echo "==> Verifying Limine archive checksum"
 echo "${LIMINE_SHA256}  ${LIMINE_ARCHIVE}" | sha256sum -c - >/dev/null
 
-if [ ! -x "$LIMINE_DIR/limine" ] || [ ! -f "$LIMINE_DIR/limine-bios.sys" ]; then
+# The official archive ships prebuilt host tools for Windows. Prefer them on
+# MSYS/MinGW; on Linux and macOS build the POSIX host tool from source.
+LIMINE_TOOL="$LIMINE_DIR/limine"
+if [ ! -x "$LIMINE_TOOL" ] || [ ! -f "$LIMINE_DIR/limine-bios.sys" ]; then
     echo "==> Extracting and building the Limine host tool"
     rm -rf "$LIMINE_DIR"
     tar -xJf "$LIMINE_ARCHIVE" -C "$BUILD_DIR/limine"
-    make -C "$LIMINE_DIR" >/dev/null
+    case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        LIMINE_TOOL="$LIMINE_DIR/limine-tool-windows-x86/limine.exe"
+        ;;
+    *)
+        make -C "$LIMINE_DIR" >/dev/null
+        LIMINE_TOOL="$LIMINE_DIR/limine"
+        ;;
+    esac
 fi
-for f in limine limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin BOOTX64.EFI BOOTIA32.EFI; do
+for f in limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin BOOTX64.EFI BOOTIA32.EFI; do
     if [ ! -f "$LIMINE_DIR/$f" ]; then
         echo "error: Limine archive is missing $f" >&2
         exit 1
     fi
 done
-
-# --- Userspace self-test ELF (Ring 3) --------------------------------------
-echo "==> Building user-selftest (Ring 3 ELF) for ${TARGET}"
-(cd "$SELFTEST_DIR" && \
-    RUSTFLAGS="-C code-model=small -C relocation-model=static" \
-    CARGO_TARGET_DIR="$USER_TARGET_DIR" \
-    cargo build --locked --release --offline --target "$TARGET")
-SELFTEST_ELF="$USER_TARGET_DIR/$TARGET/release/user-selftest"
-if [ ! -f "$SELFTEST_ELF" ]; then
-    echo "error: user-selftest binary not found at $SELFTEST_ELF" >&2
-    exit 1
-fi
 
 # --- Kernel ----------------------------------------------------------------
 echo "==> Building gemini-kernel ${VERSION} for ${TARGET}"
@@ -89,12 +86,51 @@ if [ ! -f "$KERNEL" ]; then
     exit 1
 fi
 
+# --- Ring 3 test processes (separate ELF64 executables) --------------------
+echo "==> Building Ring 3 user test processes for ${TARGET}"
+# rust-lld runs as a native Windows binary on MSYS and needs a Windows path.
+native_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s' "$1"
+    fi
+}
+USER_LINKER="$(native_path "$ROOT/services/user-selftest/linker.ld")"
+if [ ! -f "$USER_LINKER" ]; then
+    echo "error: user linker script not found at $USER_LINKER" >&2
+    exit 1
+fi
+# The precompiled `core` for x86_64-unknown-none uses the kernel code model,
+# so only relocation-model and the low-half linker script are overridden.
+RUSTFLAGS="-C relocation-model=static -C link-arg=-T$USER_LINKER" \
+    cargo build --locked --release -p gemini-user-selftest --target "$TARGET"
+AI_LINKER="$(native_path "$ROOT/services/ai-service/linker.ld")"
+if [ ! -f "$AI_LINKER" ]; then
+    echo "error: user linker script not found at $AI_LINKER" >&2
+    exit 1
+fi
+RUSTFLAGS="-C relocation-model=static -C link-arg=-T$AI_LINKER" \
+    cargo build --locked --release -p gemini-ai-service --target "$TARGET"
+for name in user-selftest user-fault ai-service; do
+    if [ ! -f "$ROOT/target/$TARGET/release/$name" ]; then
+        echo "error: user binary not found at target/$TARGET/release/$name" >&2
+        exit 1
+    fi
+    file "$ROOT/target/$TARGET/release/$name" | grep -q 'ELF 64-bit LSB executable' || {
+        echo "error: $name is not an ELF64 executable" >&2
+        exit 1
+    }
+done
+
 # --- ISO staging -----------------------------------------------------------
 echo "==> Staging ISO tree"
 rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
 cp "$KERNEL" "$ISO_ROOT/boot/gemini-kernel"
-cp "$SELFTEST_ELF" "$ISO_ROOT/boot/user-selftest.elf"
+cp "$ROOT/target/$TARGET/release/user-selftest" "$ISO_ROOT/boot/user-selftest.elf"
+cp "$ROOT/target/$TARGET/release/user-fault" "$ISO_ROOT/boot/user-fault.elf"
+cp "$ROOT/target/$TARGET/release/ai-service" "$ISO_ROOT/boot/ai-service.elf"
 cp boot/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
 cp "$LIMINE_DIR/limine-bios.sys" "$LIMINE_DIR/limine-bios-cd.bin" \
    "$LIMINE_DIR/limine-uefi-cd.bin" "$ISO_ROOT/boot/limine/"
@@ -109,7 +145,7 @@ rm -f "$ISO"
     -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
     -efi-boot-part --efi-boot-image --protective-msdos-label \
     "$ISO_ROOT" -o "$ISO"
-"$LIMINE_DIR/limine" bios-install "$ISO"
+"$LIMINE_TOOL" bios-install "$ISO"
 
 rm -rf "$ISO_ROOT"
 

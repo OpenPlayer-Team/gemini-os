@@ -23,6 +23,7 @@ gemini-framebuffer = { path = "../drivers/framebuffer" }
 gemini-fs = { path = "../crates/gemini-fs" }
 gemini-keyboard = { path = "../drivers/keyboard-ps2" }
 gemini-memory = { path = "../crates/gemini-memory" }
+gemini-mouse = { path = "../drivers/mouse-ps2" }
 gemini-net = { path = "../crates/gemini-net" }
 gemini-pit = { path = "../drivers/pit-8253" }
 gemini-serial = { path = "../drivers/serial-16550" }

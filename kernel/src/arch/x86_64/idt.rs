@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::gdt::KERNEL_CODE_SELECTOR;
 use super::pic;
 use crate::sync::SyncUnsafeCell;
-use crate::{input, timer};
+use crate::{input, proc, timer};
 
 global_asm!(include_str!("../../../../arch/x86_64/isr.S"));
 
@@ -20,16 +20,16 @@ unsafe extern "C" {
     static isr_stub_table: [u64; 48];
     fn isr_reserved_stub();
     fn isr_syscall_stub();
-    fn isr_yield_stub();
 }
 
 /// Saved integer registers and interrupt frame, in stack order.
 ///
 /// The field order matches the pushes in `isr_common`: `r15` is at the lowest
 /// address, followed by the other registers, the vector, the error code and
-/// the frame pushed by the CPU. `rsp` and `ss` exist only when the CPU came
-/// from Ring 3 (privilege change); for Ring 0 frames they are not valid.
+/// the frame pushed by the CPU. `rsp`/`ss` are present only for interrupts
+/// from Ring 3 and are ignored for Ring 0 frames.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct InterruptFrame {
     pub r15: u64,
     pub r14: u64,
@@ -51,8 +51,38 @@ pub struct InterruptFrame {
     pub rip: u64,
     pub cs: u64,
     pub rflags: u64,
+    /// User stack pointer (only valid when `cs & 3 == 3`).
     pub rsp: u64,
+    /// User stack selector (only valid when `cs & 3 == 3`).
     pub ss: u64,
+}
+
+impl InterruptFrame {
+    /// All-zero frame used to initialise idle/kernel contexts.
+    pub const EMPTY: Self = Self {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        r11: 0,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rbp: 0,
+        rdi: 0,
+        rsi: 0,
+        rdx: 0,
+        rcx: 0,
+        rbx: 0,
+        rax: 0,
+        vector: 0,
+        error_code: 0,
+        rip: 0,
+        cs: 0,
+        rflags: 0,
+        rsp: 0,
+        ss: 0,
+    };
 }
 
 #[repr(C, align(16))]
@@ -79,17 +109,20 @@ impl IdtEntry {
     };
 
     fn new(handler: u64, ist: u8) -> Self {
-        Self::with_attr(handler, ist, 0x8E)
+        Self::with_dpl(handler, ist, 0)
     }
 
-    /// Build a 64-bit interrupt gate with an explicit type/attribute byte
-    /// (`0x8E` = present, DPL 0; `0xEE` = present, DPL 3).
-    fn with_attr(handler: u64, ist: u8, type_attr: u8) -> Self {
+    /// Interrupt gate reachable with `int` from Ring 3 (DPL 3).
+    fn user(handler: u64) -> Self {
+        Self::with_dpl(handler, 0, 3)
+    }
+
+    fn with_dpl(handler: u64, ist: u8, dpl: u8) -> Self {
         Self {
             offset_low: handler as u16,
             selector: KERNEL_CODE_SELECTOR,
             ist: ist & 0x7,
-            type_attr,
+            type_attr: 0x8E | ((dpl & 3) << 5), // present, 64-bit interrupt gate
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
             _zero: 0,
@@ -113,6 +146,11 @@ pub fn init() {
     // SAFETY: single boot CPU, interrupts disabled; IDT is written once.
     let idt = unsafe { &mut *IDT.get() };
     for (vector, entry) in idt.iter_mut().enumerate() {
+        if vector as u8 == gemini_abi::SYSCALL_VECTOR {
+            // SAFETY: the assembly stub is defined in `isr.S`.
+            *entry = IdtEntry::user(isr_syscall_stub as *const () as usize as u64);
+            continue;
+        }
         let handler = if vector < 48 {
             // SAFETY: the assembly table holds 48 entries (vectors 0..47).
             unsafe { isr_stub_table[vector] }
@@ -126,9 +164,6 @@ pub fn init() {
         };
         *entry = IdtEntry::new(handler, ist);
     }
-    // Syscall gate (vector 128, DPL 3) and kernel yield (vector 129, DPL 0).
-    idt[128] = IdtEntry::with_attr(isr_syscall_stub as *const () as usize as u64, 0, 0xEE);
-    idt[129] = IdtEntry::new(isr_yield_stub as *const () as usize as u64, 0);
     let pointer = IdtPointer {
         limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,
         base: idt.as_ptr() as u64,
@@ -162,49 +197,35 @@ pub fn breakpoints() -> u64 {
 }
 
 /// Rust side of the common interrupt path called from `isr_common`.
-///
-/// Returns the frame to resume: the same pointer, or the saved frame of
-/// another task after a context switch (scheduler in `crate::proc`).
 #[unsafe(no_mangle)]
-pub extern "C" fn gemini_interrupt_dispatch(frame: *mut InterruptFrame) -> *mut InterruptFrame {
-    // SAFETY: `isr_common` passes a valid pointer to the frame on the current
-    // kernel stack; interrupts are disabled in the interrupt gate.
-    let vector = unsafe { (*frame).vector };
-    match vector {
+pub extern "C" fn gemini_interrupt_dispatch(frame: &mut InterruptFrame) {
+    match frame.vector {
         // Breakpoint: trap that can resume after the `int3` instruction.
         3 => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
-            frame
         }
         32 => {
             timer::on_irq();
+            proc::on_timer(frame);
             pic::eoi(0);
-            crate::proc::on_timer(frame)
         }
+        0x80 => proc::on_syscall(frame),
         33 => {
             input::on_irq();
             pic::eoi(1);
-            frame
         }
-        128 => crate::proc::on_syscall(frame),
-        129 => crate::proc::on_yield(frame),
+        44 => {
+            input::on_mouse_irq();
+            pic::eoi(12);
+        }
         34..=47 => {
             // Unexpected PIC IRQ: mask that line so it cannot storm.
-            let irq = (vector - 32) as u8;
+            let irq = (frame.vector - 32) as u8;
             pic::mask(irq);
             pic::eoi(irq);
-            frame
         }
-        _ => {
-            // A fault raised in Ring 3 kills only the current process; a fault
-            // in Ring 0 is fatal for the kernel.
-            if unsafe { (*frame).cs & 3 } == 3 {
-                crate::proc::on_user_exception(frame)
-            } else {
-                // SAFETY: frame is valid for the duration of the handler.
-                fatal_exception(unsafe { &*frame })
-            }
-        }
+        _ if frame.cs & 3 == 3 => proc::on_user_exception(frame),
+        _ => fatal_exception(frame),
     }
 }
 

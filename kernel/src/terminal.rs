@@ -18,11 +18,12 @@ use gemini_net::{IPPROTO_TCP, IPPROTO_UDP, Ipv4Addr};
 use gemini_shell::History;
 
 use crate::bootlog::FixedString;
+use crate::ipc;
 use crate::net;
 use crate::{console, console_fb, disk, fs, heap, pmm, timer};
 
 /// Command names shown on the first line of `help`.
-const COMMAND_LIST: &str = "help, mem, ticks, uptime, version, history, echo, clear";
+const COMMAND_LIST: &str = "help, mem, ticks, uptime, version, buildinfo, history, echo, clear, desktop, diag, fsck, logs, recover, install";
 /// Maximum length of one mirrored output line.
 const MAX_OUTPUT: usize = 160;
 
@@ -33,16 +34,31 @@ pub enum Outcome {
     Continue,
     /// Clear the screen and print a fresh prompt at the top.
     Clear,
+    /// Start the graphical desktop and return to the terminal when it exits.
+    Desktop,
 }
 
 /// Print one output line on the console and mirror it to the serial port.
+/// Optional desktop terminal output buffer. When set, `emit` appends to it
+/// instead of writing to the screen console.
+static mut DESKTOP_OUTPUT: Option<*mut alloc::vec::Vec<FixedString<MAX_OUTPUT>>> = None;
+
 fn emit(args: fmt::Arguments<'_>) {
     let mut line = FixedString::<MAX_OUTPUT>::new();
     let _ = line.write_fmt(args);
+    unsafe {
+        if let Some(ptr) = DESKTOP_OUTPUT {
+            (*ptr).push(line);
+            return;
+        }
+    }
     console_fb::print_line(line.as_str());
     console::write_str("[terminal] ");
     console::write_str(line.as_str());
-    console::write_str("\n");
+    console::write_str(
+        "
+",
+    );
 }
 
 /// Write a serial-only line (used when the console is about to be cleared).
@@ -84,6 +100,15 @@ pub fn execute(input: &str, history: &History) -> Outcome {
                 "Network: fetch HOST PORT PATH, fw [block|allow|remove] tcp|udp PORT."
             ));
             emit(format_args!(
+                "IPC: ipc status, ipc echo TEXT (supervisor channel)."
+            ));
+            emit(format_args!(
+                "Desktop: desktop (start the graphical shell). In the desktop, open the Terminal app from the dock or press 6."
+            ));
+            emit(format_args!(
+                "Diagnostics: diag, fsck, logs, recover, install, buildinfo."
+            ));
+            emit(format_args!(
                 "Line editing: Left/Right, Home/End, Delete, Backspace; Up/Down history."
             ));
         }
@@ -120,10 +145,20 @@ pub fn execute(input: &str, history: &History) -> Outcome {
                 timer::TIMER_HZ
             ));
         }
-        "version" => emit(format_args!(
-            "GEMINI-OS {} (x86_64, bare-metal, no_std)",
-            crate::VERSION
-        )),
+        "version" => {
+            emit(format_args!(
+                "GEMINI-OS {} ({} , bare-metal, no_std)",
+                crate::VERSION,
+                crate::BUILD_ARCH
+            ));
+            emit(format_args!(
+                "Build: commit {} date {} profile {} target {}",
+                crate::BUILD_COMMIT,
+                crate::BUILD_DATE,
+                crate::BUILD_PROFILE,
+                crate::BUILD_TARGET
+            ));
+        }
         "history" => {
             if history.is_empty() {
                 emit(format_args!("History is empty."));
@@ -626,10 +661,180 @@ pub fn execute(input: &str, history: &History) -> Outcome {
                 }
             }
         }
+        "ipc" => {
+            let (verb, rest) = command.args.split_once(' ').unwrap_or((command.args, ""));
+            let pid = ipc::service_pid();
+            let (sent, received, waits, wakes, errors) = ipc::counters();
+            match (verb, rest.is_empty()) {
+                ("status", true) => {
+                    emit(format_args!(
+                        "IPC: channel 0, service pid={pid}, sent={sent} recv={received} waits={waits} wakes={wakes} errors={errors}"
+                    ));
+                }
+                ("echo", false) if rest.len() <= gemini_abi::MAX_IPC_MESSAGE => {
+                    match ipc::kernel_send(0, rest.as_bytes()) {
+                        Ok(_) => {
+                            let mut buffer = [0u8; gemini_abi::MAX_IPC_MESSAGE];
+                            let start = timer::ticks();
+                            let mut reply = None;
+                            while timer::ticks().wrapping_sub(start) < 50 {
+                                // SAFETY: kernel context; `hlt` lets IRQ0
+                                // schedule the Ring 3 service while we wait.
+                                unsafe {
+                                    core::arch::asm!("sti; hlt", options(nomem, nostack));
+                                }
+                                if let Ok(size) = ipc::kernel_recv(0, &mut buffer) {
+                                    reply = Some(size);
+                                    break;
+                                }
+                            }
+                            match reply {
+                                Some(size) => emit(format_args!(
+                                    "IPC: {}",
+                                    core::str::from_utf8(&buffer[..size]).unwrap_or("invalid utf8")
+                                )),
+                                None => emit(format_args!("IPC: timeout waiting for service")),
+                            }
+                        }
+                        Err(error) => emit(format_args!("IPC: send failed ({error})")),
+                    }
+                }
+                _ => emit(format_args!("Usage: ipc status | ipc echo TEXT")),
+            }
+        }
+        "desktop" => {
+            emit(format_args!(
+                "Starting desktop. Use the Terminal app in the dock (key 6) to get a shell back."
+            ));
+            return Outcome::Desktop;
+        }
+        "buildinfo" => {
+            emit(format_args!(
+                "GEMINI-OS {} ({} , bare-metal, no_std)",
+                crate::VERSION,
+                crate::BUILD_ARCH
+            ));
+            emit(format_args!(
+                "commit: {}  date: {}  profile: {}  target: {}",
+                crate::BUILD_COMMIT,
+                crate::BUILD_DATE,
+                crate::BUILD_PROFILE,
+                crate::BUILD_TARGET
+            ));
+        }
+        "diag" | "diagnose" | "sysinfo" => {
+            emit(format_args!(
+                "System: GEMINI-OS {} ({}) commit {}",
+                crate::VERSION,
+                crate::BUILD_ARCH,
+                crate::BUILD_COMMIT
+            ));
+            let pmm_stats = pmm::stats();
+            let heap_stats = heap::stats();
+            emit(format_args!(
+                "Memory: {} / {} frames free, heap {} B used / {} B free",
+                pmm_stats.free_frames,
+                pmm_stats.frame_count,
+                heap_stats.used_bytes,
+                heap_stats.free_bytes
+            ));
+            emit(format_args!("{}", disk::summary().as_str()));
+            if net::available() {
+                if let Some(status) = net::status() {
+                    emit(format_args!(
+                        "Network: {} (link {}) RX {} TX {} dropped {}",
+                        if status.configured {
+                            "configured"
+                        } else {
+                            "unconfigured"
+                        },
+                        if status.link_up { "up" } else { "down" },
+                        status.rx_frames,
+                        status.tx_frames,
+                        status.dropped
+                    ));
+                }
+            } else {
+                emit(format_args!("Network: unavailable"));
+            }
+            let ticks = timer::ticks();
+            emit(format_args!(
+                "Uptime: {} ticks ({} Hz PIT)",
+                ticks,
+                timer::TIMER_HZ
+            ));
+        }
+        "fsck" => {
+            match fs::with(|fs| {
+                let info = fs.info()?;
+                let stats = fs.stats()?;
+                Ok((info, stats))
+            }) {
+                Ok((info, stats)) => emit(format_args!(
+                    "fsck: OK (GemFS v{}, {} blocks, {}/{} free, {}/{} inodes free)",
+                    info.version,
+                    info.block_count,
+                    stats.free_blocks,
+                    stats.data_blocks,
+                    stats.free_inodes,
+                    stats.inode_count
+                )),
+                Err(FsError::NotFormatted) => {
+                    emit(format_args!("fsck: disk not formatted (use 'format')"))
+                }
+                Err(err) => emit(format_args!("fsck: FAILED ({err})")),
+            }
+        }
+        "logs" => {
+            emit(format_args!(
+                "Boot log is mirrored to the serial console (COM1)."
+            ));
+            emit(format_args!(
+                "Use the QEMU serial output or 'diag' for current system state."
+            ));
+        }
+        "recover" => {
+            emit(format_args!("Recovery: non-destructive checks"));
+            emit(format_args!("  1. diag     - system diagnostics"));
+            emit(format_args!("  2. fsck     - filesystem consistency check"));
+            emit(format_args!("  3. disk     - disk and GemFS status"));
+            emit(format_args!("  4. net      - network status"));
+            emit(format_args!(
+                "Recovery never runs destructive operations automatically."
+            ));
+            emit(format_args!(
+                "Use 'format force' only to erase a corrupt filesystem."
+            ));
+        }
+        "install" => {
+            emit(format_args!(
+                "Installer: GEMINI-OS {} ({})",
+                crate::VERSION,
+                crate::BUILD_ARCH
+            ));
+            emit(format_args!(
+                "This live environment can install to an ATA disk."
+            ));
+            emit(format_args!("Available disk: {}", disk::summary().as_str()));
+            emit(format_args!(
+                "Steps: format target disk, write kernel and bootloader, create config."
+            ));
+            emit(format_args!(
+                "Destructive operations require explicit confirmation."
+            ));
+            emit(format_args!("See docs/INSTALL.md for the full procedure."));
+        }
         other => emit(format_args!(
             "Unknown command: '{}'. Type 'help' for the list.",
             other
         )),
     }
     Outcome::Continue
+}
+
+/// Redirect terminal output to a desktop buffer, or back to the console.
+pub fn set_output_target(target: Option<*mut alloc::vec::Vec<FixedString<MAX_OUTPUT>>>) {
+    unsafe {
+        DESKTOP_OUTPUT = target;
+    }
 }

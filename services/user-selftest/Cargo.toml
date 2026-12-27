@@ -1,26 +1,36 @@
 [package]
-name = "user-selftest"
-version = "0.5.0"
-edition = "2024"
+name = "gemini-user-selftest"
+description = "Ring 3 test processes for the 0.6-A1 syscall ABI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
 publish = false
-description = "GEMINI-OS Ring 3 userspace self-test program (loaded as a Limine module)"
+
+autobins = false
 
 [[bin]]
 name = "user-selftest"
-path = "src/main.rs"
+path = "src/selftest.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "user-fault"
+path = "src/fault.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "user-ipc-service"
+path = "src/ipc_service.rs"
+test = false
+bench = false
+
+[lib]
+name = "gemini_user_selftest"
+path = "src/lib.rs"
+
 [dependencies]
 gemini-abi = { path = "../../crates/gemini-abi" }
-
-[profile.release]
-opt-level = "s"
-lto = false
-codegen-units = 1
-panic = "abort"
-strip = true
-
-# Independent workspace: built with small code model for user virtual
-# addresses (see scripts/build-iso.sh); the kernel uses code-model=kernel.
-[workspace]

@@ -11,8 +11,6 @@
 
 use core::cell::UnsafeCell;
 
-use crate::paging;
-
 /// Base revision requested from the bootloader by this kernel.
 pub const REQUESTED_BASE_REVISION: u64 = 6;
 
@@ -184,34 +182,27 @@ pub struct MemmapEntry {
     pub kind: u64,
 }
 
-/// Limine file description (modules and other bootloader files).
+/// First fields of a Limine `struct limine_file` (module or executable).
+/// Only these are read by the Ring 3 ELF loader.
 #[repr(C)]
-pub struct LimineFile {
-    pub revision: u64,
-    pub address: u64,
+pub struct ModuleFile {
+    _revision: u64,
+    /// Virtual address of the module contents (already HHDM-mapped).
+    pub address: *const u8,
+    /// Size of the module in bytes.
     pub size: u64,
+    /// Path used in `limine.conf`, NUL-terminated.
     pub path: *const u8,
+    /// `module_string` from `limine.conf`, NUL-terminated.
     pub string: *const u8,
-    pub media_type: u32,
-    pub unused: u32,
-    pub tftp_ipv4: [u8; 4],
-    pub tftp_port: u32,
-    pub partition_index: u32,
-    pub mbr_disk_id: u32,
-    pub gpt_disk_uuid: [u8; 16],
-    pub gpt_part_uuid: [u8; 16],
-    pub part_uuid: [u8; 16],
 }
 
 #[repr(C)]
-struct ModuleResponse {
+pub struct ModuleResponse {
     _revision: u64,
     module_count: u64,
-    modules: *const *const LimineFile,
+    modules: *const *const ModuleFile,
 }
-
-/// Maximum number of Limine modules the kernel will look at.
-pub const MAX_MODULES: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Request instances. The linker keeps them, in order, between the markers.
@@ -337,57 +328,47 @@ pub fn memmap() -> Option<&'static MemmapResponse> {
     MEMMAP_REQUEST.response()
 }
 
-/// Number of external modules provided by the bootloader (capped).
-pub fn module_count() -> usize {
-    let Some(response) = MODULE_REQUEST.response() else {
-        return 0;
-    };
-    usize::try_from(response.module_count)
-        .unwrap_or(0)
-        .min(MAX_MODULES)
+/// Modules declared with `module_path` in `limine.conf`.
+pub fn modules() -> Option<&'static ModuleResponse> {
+    MODULE_REQUEST.response()
 }
 
-/// External module `index`, if present.
-pub fn module(index: usize) -> Option<&'static LimineFile> {
-    let response = MODULE_REQUEST.response()?;
-    if index >= module_count() || response.modules.is_null() {
-        return None;
+impl ModuleResponse {
+    /// Number of modules reported by Limine (capped defensively at 16).
+    pub fn count(&self) -> u64 {
+        self.module_count.min(16)
     }
-    // SAFETY: index is below the count reported by Limine; the array holds
-    // `module_count` pointers to `limine_file` structures.
-    let file = unsafe { *response.modules.add(index) };
-    if file.is_null() {
-        None
-    } else {
-        // SAFETY: non-null entry provided by the bootloader.
-        Some(unsafe { &*file })
-    }
-}
 
-impl LimineFile {
-    /// Bytes of the file, if the address and size are usable.
-    ///
-    /// Limine base revision 6 reports a virtual address (HHDM); older layouts
-    /// used a physical address. Both are accepted.
-    pub fn bytes(&self) -> Option<&'static [u8]> {
-        if self.address == 0 || self.size == 0 || self.size > 512 * 1024 {
+    /// Get module `index`, checking the pointer array provided by Limine.
+    pub fn module(&self, index: u64) -> Option<&'static ModuleFile> {
+        if index >= self.count() || self.modules.is_null() {
             return None;
         }
-        let hhdm = paging::hhdm()?;
-        let addr = if self.address >= hhdm {
-            self.address
+        // SAFETY: Limine guarantees `module_count` valid module pointers.
+        let ptr = unsafe { *self.modules.add(index as usize) };
+        if ptr.is_null() {
+            None
         } else {
-            paging::phys_to_virt(self.address)? as u64
-        };
-        // SAFETY: the bootloader keeps module contents in memory for the
-        // lifetime of the kernel; size is capped above.
-        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, self.size as usize) })
+            // SAFETY: pointer and contents are valid for the kernel lifetime.
+            Some(unsafe { &*ptr })
+        }
+    }
+}
+
+impl ModuleFile {
+    /// Module data as a byte slice, capped at 1 MiB.
+    pub fn bytes(&self) -> Option<&'static [u8]> {
+        if self.address.is_null() || self.size > 1024 * 1024 {
+            return None;
+        }
+        // SAFETY: Limine maps the module at `address` for `size` bytes.
+        Some(unsafe { core::slice::from_raw_parts(self.address, self.size as usize) })
     }
 
-    /// Module path reported by Limine, if valid UTF-8.
-    pub fn path(&self) -> Option<&'static str> {
-        // SAFETY: protocol guarantees a NUL-terminated string or null.
-        unsafe { cstr_to_str(self.path) }
+    /// `module_string` as a UTF-8 string, if present.
+    pub fn label(&self) -> Option<&'static str> {
+        // SAFETY: Limine provides NUL-terminated strings.
+        unsafe { cstr_to_str(self.string) }
     }
 }
 

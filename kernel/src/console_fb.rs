@@ -5,11 +5,15 @@
 //! when the grid is full. The input line never wraps: the prompt takes 8 cells
 //! and the line holds at most 69 characters. The console is a kernel terminal,
 //! not a desktop environment.
+//!
+//! Restyled with the GEMINI-OS 0.7 design system: rounded panel, gradient
+//! header, glass surfaces and drop-shadowed text.
 
 use gemini_framebuffer::{Color, Framebuffer, GLYPH_HEIGHT, GLYPH_WIDTH, TextGrid, text_width};
 use gemini_shell::LINE_MAX;
 
 use crate::bootlog::Level;
+use crate::design::*;
 use crate::sync::SyncUnsafeCell;
 
 /// Grid columns (78 chars * 16 px = 1248 px at scale 2).
@@ -23,16 +27,6 @@ const STYLE_LILAC: u8 = 2;
 const STYLE_AMBER: u8 = 3;
 const STYLE_DIM: u8 = 4;
 
-const BG: Color = Color::rgb(8, 10, 16);
-const PANEL: Color = Color::rgb(13, 16, 25);
-const BORDER: Color = Color::rgb(38, 44, 62);
-const TEXT: Color = Color::rgb(236, 240, 249);
-const MUTED: Color = Color::rgb(138, 146, 168);
-const DIM: Color = Color::rgb(92, 100, 122);
-const LIME: Color = Color::rgb(180, 242, 74);
-const PURPLE: Color = Color::rgb(139, 92, 246);
-const LILAC: Color = Color::rgb(196, 181, 253);
-const AMBER: Color = Color::rgb(251, 191, 36);
 const PROMPT: &str = "gemini> ";
 
 struct ConsoleState {
@@ -68,21 +62,11 @@ fn state() -> &'static mut ConsoleState {
 fn style_color(style: u8) -> Color {
     match style {
         STYLE_LIME => LIME,
-        STYLE_LILAC => LILAC,
+        STYLE_LILAC => VIOLET,
         STYLE_AMBER => AMBER,
         STYLE_DIM => DIM,
         _ => TEXT,
     }
-}
-
-fn draw_border(fb: &Framebuffer, x: usize, y: usize, w: usize, h: usize, color: Color) {
-    if w < 2 || h < 2 {
-        return;
-    }
-    fb.fill_rect(x as isize, y as isize, w, 1, color);
-    fb.fill_rect(x as isize, (y + h - 1) as isize, w, 1, color);
-    fb.fill_rect(x as isize, y as isize, 1, h, color);
-    fb.fill_rect((x + w - 1) as isize, y as isize, 1, h, color);
 }
 
 /// Start the console on `fb` and draw the frame.
@@ -224,31 +208,48 @@ pub fn redraw() {
     let grid_x = w.saturating_sub(grid_w) / 2;
     let header_scale = if w >= 800 { 2 } else { 1 };
     let divider_y = if header_scale == 2 { 34 } else { 26 };
-    let grid_y = divider_y + if scale == 2 { 12 } else { 8 };
+    let grid_y: usize = divider_y + if scale == 2 { 12 } else { 8 };
 
-    fb.clear(BG);
-    let split = w * 58 / 100;
-    fb.fill_rect(0, 0, split, 5, LIME);
-    fb.fill_rect(split as isize, 0, w - split, 5, PURPLE);
+    // Background: subtle gradient from deep graphite to slightly lighter.
+    fb.fill_gradient_rect(0, 0, w, h, Color::rgb(6, 10, 18), Color::rgb(14, 18, 28));
+
+    // Header band with rounded bottom corners.
+    let header_h = if header_scale == 2 { 64 } else { 40 };
+    fb.fill_gradient_rect(
+        0,
+        0,
+        w,
+        header_h,
+        Color::rgb(20, 26, 40),
+        Color::rgb(28, 36, 52),
+    );
+    // Bottom edge of header band: rounded corner fill
+    fb.fill_rect(
+        0,
+        header_h.saturating_sub(RADIUS) as isize,
+        w,
+        RADIUS,
+        Color::rgb(28, 36, 52),
+    );
 
     // Header: logo tile, product name, version, role.
-    let logo = if header_scale == 2 { 22 } else { 14 };
-    fb.fill_rect(16, 9, logo, logo, LIME);
+    let logo = if header_scale == 2 { 28 } else { 16 };
+    fb.fill_round_rect(16, 10, logo, logo, RADIUS_SM, LIME);
     let glyph_scale = if header_scale == 2 { 2 } else { 1 };
     let glyph_size = GLYPH_HEIGHT * glyph_scale;
     let glyph_off = (logo - glyph_size) / 2;
     fb.draw_char(
         (16 + glyph_off) as isize,
-        (9 + glyph_off) as isize,
+        (10 + glyph_off) as isize,
         'G',
         BG,
         glyph_scale,
     );
-    let title_x = 16 + logo + 10;
-    let title_y = (9 + glyph_off) as isize;
+    let title_x = 16 + logo + 12;
+    let title_y = (10 + glyph_off) as isize;
     let end = fb.draw_text(title_x as isize, title_y, "GEMINI-OS", TEXT, header_scale);
     fb.draw_text(
-        end + 10,
+        end + 12,
         title_y,
         concat!("v", env!("CARGO_PKG_VERSION")),
         LIME,
@@ -259,29 +260,28 @@ pub fn redraw() {
     if w > title_x + right_w + 60 {
         fb.draw_text(
             (w - 16 - right_w) as isize,
-            (9 + (logo - GLYPH_HEIGHT) / 2) as isize,
+            (10 + (logo - GLYPH_HEIGHT) / 2) as isize,
             right,
             MUTED,
             1,
         );
     }
-    fb.fill_rect(16, divider_y as isize, w.saturating_sub(32), 1, BORDER);
 
-    // Console panel.
-    fb.fill_rect(
-        (grid_x as isize) - 6,
-        (grid_y as isize) - 6,
-        grid_w + 12,
-        grid_h + 12,
-        PANEL,
-    );
-    draw_border(
+    // Divider line.
+    fb.fill_rect(16, header_h as isize, w.saturating_sub(32), 1, BORDER);
+
+    // Console panel: glass surface with rounded corners.
+    let panel_x = grid_x.saturating_sub(8);
+    let panel_y = grid_y.saturating_sub(8);
+    let panel_w = grid_w + 16;
+    let panel_h = grid_h + 16;
+    draw_card(
         &fb,
-        grid_x - 6,
-        grid_y - 6,
-        grid_w + 12,
-        grid_h + 12,
-        BORDER,
+        panel_x as isize,
+        panel_y as isize,
+        panel_w,
+        panel_h,
+        RADIUS,
     );
 
     for (row_index, row) in console.grid.cells().iter().enumerate() {
@@ -313,18 +313,26 @@ pub fn redraw() {
         }
     }
 
-    // Footer.
-    let footer_y = h.saturating_sub(20);
+    // Footer: glass strip with rounded corners.
+    let footer_y = h.saturating_sub(24);
+    let footer_h = 20;
+    draw_card(&fb, 0, footer_y as isize, w, footer_h, RADIUS_SM);
     fb.draw_text(
         16,
-        footer_y as isize,
-        "Milestone 0.5 | e1000 | TCP/IP stack | HTTP :8080 | GemFS v1 | ATA PIO",
+        (footer_y + 4) as isize,
+        "Milestone 0.7 | Glass UI | e1000 | TCP/IP | HTTP :8080 | GemFS v1 | ATA PIO",
         MUTED,
         1,
     );
     let tag = "experimental";
     let tag_w = text_width(tag, 1);
     if w > 16 + tag_w + 40 {
-        fb.draw_text((w - 16 - tag_w) as isize, footer_y as isize, tag, DIM, 1);
+        fb.draw_text(
+            (w - 16 - tag_w) as isize,
+            (footer_y + 4) as isize,
+            tag,
+            DIM,
+            1,
+        );
     }
 }

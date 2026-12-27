@@ -1,34 +1,48 @@
-/* GEMINI-OS user program linker script: statically linked at 0x400000. */
+/* Low-half ELF64 executable loaded by the GEMINI-OS Ring 3 ELF loader.
+ * Every PT_LOAD segment starts on a 4 KiB boundary so the loader can map it
+ * page by page with user/supervisor and NX flags. */
+OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(_start)
+
+PHDRS
+{
+    text PT_LOAD FLAGS(0x05);   /* read, execute */
+    rodata PT_LOAD FLAGS(0x04); /* read */
+    data PT_LOAD FLAGS(0x06);   /* read, write */
+}
 
 SECTIONS
 {
-    . = 0x400000;
+    . = 0x0000000000400000;
 
-    .text ALIGN(0x1000) : {
-        *(.text._start)
+    .text : {
         *(.text .text.*)
-    }
+    } :text
 
-    .rodata ALIGN(0x1000) : {
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .rodata : {
         *(.rodata .rodata.*)
-    }
+    } :rodata
 
-    .data ALIGN(0x1000) : {
-        *(.data .data.*)
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .got : {
         *(.got)
-    }
+    } :data
 
-    .bss ALIGN(0x1000) : {
+    .data : {
+        *(.data .data.*)
+    } :data
+
+    .bss : {
         *(.bss .bss.*)
         *(COMMON)
-    }
+    } :data
 
     /DISCARD/ : {
-        *(.eh_frame)
-        *(.eh_frame_hdr)
+        *(.eh_frame*)
+        *(.note .note.*)
         *(.comment)
-        *(.note*)
-        *(.gnu*)
     }
 }

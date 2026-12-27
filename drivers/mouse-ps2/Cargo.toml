@@ -1,0 +1,13 @@
+[package]
+name = "gemini-mouse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "PS/2 mouse driver (i8042 auxiliary port) and packet decoder for GEMINI-OS"
+publish = false
+
+[lib]
+name = "gemini_mouse"
+path = "src/lib.rs"

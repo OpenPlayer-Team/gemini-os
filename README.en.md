@@ -2,7 +2,7 @@
 
 **GEMINI-OS** is an original operating system written mainly in Rust: a `no_std` bare-metal kernel, a modern desktop, a terminal, services and an AI assistant with Ollama and Google Gemini. It is not a renamed Linux distribution: the kernel does not use Linux, GRUB or operating-system libraries.
 
-> **Status: 0.5.0, experimental.** This release adds networking and services: an Intel e1000 (82540EM) driver with DMA and polling, an IPv4 stack with ARP, ICMP, UDP, TCP, DHCP, DNS and a rule-based firewall, an HTTP/1.0 service on TCP port 8080, an HTTP client (`fetch`) and network terminal commands. Storage, GemFS v1, the terminal, kernel-managed memory, interrupts, timer, active PS/2 keyboard and framebuffer console come from earlier releases. Desktop, AI assistant and ARMv6 are not present yet.
+> **Status: 0.5.0, experimental.** This release adds networking and services: an Intel e1000 (82540EM) driver with DMA and polling, an IPv4 stack with ARP, ICMP, UDP, TCP, DHCP, DNS and a rule-based firewall, an HTTP/1.0 service on TCP port 8080, an HTTP client (`fetch`) and network terminal commands. Storage, GemFS v1, the terminal, kernel-managed memory, interrupts, timer, active PS/2 keyboard and framebuffer console come from earlier releases. The development branch includes phase **0.6-A1** (Ring 3 processes, scheduler and syscalls, verified in QEMU BIOS/UEFI) and the **0.7 "Liquid Glass"** desktop (see [Desktop 0.7](#desktop-07--liquid-glass)); a real AI assistant and ARMv6 are not present yet. See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/TESTING.md](docs/TESTING.md).
 
 ![GEMINI-OS 0.5.0 terminal in QEMU](docs/images/terminal-0.5.0.png)
 
@@ -93,6 +93,7 @@ arch/x86_64/isr.S           Intel-syntax interrupt stubs (48 vectors + reserved 
 drivers/serial-16550/       gemini-serial: 16550 UART driver on COM1 (no_std, host-testable)
 drivers/framebuffer/        gemini-framebuffer: 32-bpp framebuffer, 8x8 font, TextGrid (no_std, host-testable)
 drivers/keyboard-ps2/       gemini-keyboard: i8042 controller and scan code set 1 decoder (no_std, host-testable)
+drivers/mouse-ps2/          gemini-mouse: PS/2 mouse on the i8042 auxiliary port/IRQ12 and 3-byte packet decoder (no_std, host-testable)
 drivers/pit-8253/           gemini-pit: PIT 8253/8254 divisor calculation (no_std, host-testable)
 drivers/ata-pio/            gemini-ata: ATA PIO LBA28 driver for the primary master (no_std, host-testable)
 drivers/e1000/              gemini-e1000: e1000 82540EM registers, descriptors and helpers (no_std, host-testable)
@@ -112,6 +113,52 @@ CHANGELOG.md                release history
 ```
 
 Networking lives in the kernel (`kernel/src/net/`, `crates/gemini-net`, `drivers/e1000`), not in a separate `networking/` directory. Directories planned for later milestones (`services/ai-service/`, `desktop/`, `applications/`, `installer/`, `scheduler/`, `arch/armv6/`) **do not exist yet**: they will be created only when they contain real code.
+
+## Desktop 0.7 — Liquid Glass
+
+The Limine menu offers two boot modes: **GEMINI-OS 0.7 preview (desktop)**
+(default) and the interactive terminal. The desktop is a native `no_std` Rust
+framebuffer compositor (`kernel/src/desktop.rs` + `kernel/src/desktop/`) with
+no external UI framework:
+
+- **Real frosted glass**: the aurora wallpaper is generated and blurred once
+  at quarter resolution (two-pass box blur) into a backdrop cache; glass
+  panels mix that blurred backdrop with a tint (opacity 50–90%), a top sheen,
+  a specular border and a soft drop shadow. Frames are composed in a RAM back
+  buffer and presented atomically (double buffering); primitives use integer
+  fixed-point math to stay fast under QEMU TCG emulation.
+- **Window manager**: up to 5 overlapping windows with focus, z-order,
+  animated open/close/minimize/maximize/restore, keyboard move (`W`) and
+  resize (`R`) modes, and controls in each title bar. A PS/2 mouse on IRQ12
+  drives a visible pointer: clicks focus windows and press buttons
+  (title-bar controls, dock, top bar, overlays, Settings rows, Monitor tabs,
+  Files rows, Dashboard tiles); a title-bar drag moves a window and a
+  bottom-right corner drag resizes it.
+- **Chrome**: top bar with RTC clock/date, mode chip, FPS chip, quick
+  settings and notifications; bottom dock with app icons, running indicators
+  and tooltips; toast notifications.
+- **Apps**: Dashboard, Files (GemFS browser), System Monitor (measured frame
+  time, FPS, CPU load, frame history, memory, kernel, network, storage),
+  Settings (accent, glass opacity, reduced effects, FPS chip, 24-hour clock,
+  do-not-disturb, About) and AI Assistant (Ring 3 service
+  facts and readiness checklist; the provider backend is still inactive).
+- **Overlays**: launcher (`SPACE`), quick settings (`Q`), notifications
+  (`N`), calendar (`C`) and About (`I`).
+
+Keys: `1`–`5` open/focus apps, `SPACE` launcher, `TAB` cycle windows,
+`W` move, `R` resize, `M` maximize/restore, `Z` minimize, `X` close,
+`Q` quick settings, `N` notifications, `C` calendar, `I` About. The text
+terminal is also a desktop app in a window (`6` or the launcher) and runs the
+same commands; `T` no longer leaves the desktop.
+**Reduced effects** disables blur, shadows and animations.
+Settings live in memory only; no user data or configuration files are touched.
+
+`tests/desktop_qemu.py` boots the desktop entry in QEMU (BIOS), captures 30
+real framebuffer screenshots and verifies apps, monitor tabs, overlays,
+window controls, move/resize modes, reduced effects, mouse clicks,
+title-bar drag, corner resize and the terminal handoff. Measured in QEMU TCG (no KVM): wallpaper + blur cache ~0.21 s at
+start, ~90–115 ms per full frame with one window, ~200–320 ms with several
+overlapping windows or live animations.
 
 ## Security
 

@@ -1,6 +1,6 @@
 # Architettura
 
-Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.5.0 con i primi elementi della fase 0.6-A1 (processi Ring 3 e syscall). Le sezioni finali descrivono solo i milestone futuri e sono marcate come progetto.
+Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.5.0. Le sezioni finali descrivono solo i milestone futuri e sono marcate come progetto.
 
 ## Principi
 
@@ -15,13 +15,13 @@ Questo documento descrive l'architettura **implementata** in GEMINI-OS 0.5.0 con
 ```text
 drivers/
   serial-16550/         gemini-serial: driver UART 16550 (no_std, 3 test host)
-  framebuffer/          gemini-framebuffer: framebuffer 32 bpp + TextGrid (no_std, 17 test host)
+  framebuffer/          gemini-framebuffer: framebuffer 32 bpp, primitive intere AA (round rect, ombre, cerchi, linee), doppio buffering e TextGrid (no_std, 23 test host)
   keyboard-ps2/         gemini-keyboard: i8042 + decoder scancode set 1 (no_std, 7 test host)
   pit-8253/             gemini-pit: PIT 8253/8254 (no_std, 3 test host)
   ata-pio/              gemini-ata: driver ATA PIO LBA28 primary master (no_std, 6 test host)
   e1000/                gemini-e1000: registri, descrittori e helper e1000 82540EM (no_std, 6 test host)
 crates/
-  gemini-abi/           ABI syscall kernel/userspace: numeri, errori, wrapper (no_std)
+  gemini-abi/           numeri syscall, errori, selettori utente e parser ELF64 (11 test host)
   gemini-memory/        memory map Limine, PMM bitmap, indici page table (no_std, 16 test host)
   gemini-alloc/         allocatore free-list (no_std, 8 test host)
   gemini-shell/         line editor, cronologia, parser comandi (no_std, 15 test host)
@@ -33,25 +33,30 @@ kernel/src/
   bootlog.rs            log di boot copiato in una lista statica (32 righe)
   console_fb.rs         console/terminale 78x45 nel framebuffer con riga modificabile
   terminal.rs           comandi built-in del terminale (sistema, filesystem, rete)
+  desktop.rs            desktop 0.7 «Liquid Glass»: entry, loop hlt+input, statistiche frame
+  desktop/              wallpaper.rs (generatore + cache blur quarto di risoluzione), glass.rs (vetro, ombre, dim),
+                        wm.rs (finestre, focus, z-order, transizioni, move/resize), state.rs (stato, input, stats RDTSC),
+                        apps.rs (Dashboard, Files, Monitor, Settings, Assistant), panels.rs (top bar, dock, toast, overlay)
+  ui.rs                 componenti UI riutilizzabili e icone vettoriali 24x24
+  design.rs             Design System Liquid Glass: palette, raggi, spaziature, motion, helper
+  rtc.rs                lettura CMOS RTC (data/ora), calendario e test
   disk.rs               stato del disco ATA, init, KernelDisk come BlockDevice
   fs.rs                 istanza globale GemFS e fs::with
   pci.rs                scansione PCI (0xCF8/0xCFC), ricerca e1000 8086:100E, BAR0
   net/mod.rs            stack di rete nel kernel, stato, DHCP, ping, DNS, TCP/HTTP, firewall
   net/e1000.rs          driver kernel e1000: MMIO, reset, MAC, ring RX/TX, DMA, polling
-  proc/mod.rs           task kernel terminale, task utenti, scheduler preemptivo, syscall, cambio contesto
-  proc/elf.rs           loader ELF64 con validazione header e segmenti PT_LOAD
-  proc/uaccess.rs       validazione puntatori e copia sicura da userspace
   bootui.rs             schermata di panico
   pmm.rs                PMM bitmap statica da 4 GiB
-  paging.rs             page table proprie per heap, MMIO APIC e finestra MMIO e1000
+  paging.rs             page table proprie per heap, MMIO APIC, MMIO e1000 e processi U/S+NX
+  proc/                 processi Ring 3, PML4 per processo, ELF loader, scheduler, syscall, uaccess
   heap.rs               #[global_allocator] con sezioni critiche
   memory.rs             setup memoria: PMM, heap, self-test
   timer.rs              tick PIT su IRQ0 e self-test
   input.rs              coda eventi tastiera
   sync.rs               sync primitive minime
   arch/x86_64/          port.rs, gdt.rs, idt.rs, pic.rs, apic.rs
-boot/limine.conf        configurazione Limine (kernel + modulo user-selftest.elf)
-services/user-selftest/  ELF di test Ring 3 (mode 0: hello+exit 42; mode 1: fault isolato)
+services/user-selftest/ due ELF64 Ring 3 di test (`user-selftest`, `user-fault`) caricati come moduli Limine
+boot/limine.conf        configurazione Limine
 scripts/                build-iso.sh, make-disk.sh, run-qemu.sh
 tests/boot_qemu.sh      test QEMU BIOS/UEFI a due avvii (tastiera, terminale, filesystem, rete, persistenza)
 docs/                   documentazione e screenshot reali
@@ -194,14 +199,16 @@ Formato di un inode (128 byte, little-endian): `used` (u8), `kind` (u8: 1 file, 
 - **Editor di riga e cronologia** (`crates/gemini-shell`): `LineEditor` tiene la riga (massimo 69 caratteri ASCII stampabili), la posizione del cursore e la cronologia (16 voci, in memoria). Supporta inserimento in mezzo alla riga, Backspace, Delete, frecce sinistra/destra, Home, End; Up/Down scorrono la cronologia e Down dopo l'ultima voce ripristina la bozza. La cronologia salta righe vuote e duplicati consecutivi, scarta la voce più vecchia quando è piena e registra il comando prima di eseguirlo. `parse_command` separa nome e argomenti (testo restante senza spazi ai bordi).
 - **Console** (`kernel/src/console_fb.rs` + `TextGrid` in `drivers/framebuffer/src/text.rs`): griglia 78x45, font 8x8 scala 2, 1280x800. Prompt `gemini> `, riga di input modificabile senza a capo (`update_input` cancella 69 celle dopo il prompt, riscrive il testo e posiziona il cursore), output dei comandi, scrolling; header, footer, cursore lime e righe di boot `[ OK ]`/`[INFO]`/`[WARN]`. Ogni Invio scrive sul seriale `[gemini] Console input: "..."`.
 - **Terminale** (`kernel/src/terminal.rs`): esegue solo comandi built-in del kernel. Comandi di sistema: `help`, `mem` (frame PMM liberi/totali e heap), `ticks`, `uptime`, `version`, `history`, `echo TEXT`, `clear`. Comandi filesystem: `disk`, `format [force]`, `ls [DIR]`, `cat FILE`, `write FILE TEXT`, `mkdir DIR`, `rm FILE`, `rmdir DIR`, `chmod MODE PATH`. Comandi di rete: `net`, `netconfig IP MASK GATEWAY DNS`, `dhcp`, `ping HOST [COUNT]`, `dns NAME`, `fetch HOST PORT PATH`, `fw [block|allow|remove] tcp|udp PORT`. Un comando sconosciuto stampa un messaggio con il nome e il suggerimento `help`. Ogni riga di output va alla console e al seriale con il prefisso `[terminal]`. `clear` azzera la griglia, stampa il banner e un nuovo prompt. Nessun programma esterno.
+- **Desktop 0.7 «Liquid Glass»** (`kernel/src/desktop.rs`, `kernel/src/desktop/`, `kernel/src/ui.rs`, `kernel/src/design.rs`, `kernel/src/rtc.rs`): compositore nativo `no_std` sul framebuffer 1280x800. All'avvio `wallpaper::init` genera il wallpaper aurora in fixed-point intero, lo sfoca a 320x200 con box blur separabile a due passate (raggio 5 in coordinate di quarto) e ricampiona entrambi in cache native `WALL`/`BLUR` (stime: ~8 MB BSS). `glass::panel` compone il vetro per pixel mescolando il backdrop sfocato con tinta (opacità 50–90%), sheen superiore e bordo speculare; `glass::floater` aggiunge l'ombra morbida (SDF intera con radice intera); `wm.rs` gestisce fino a 5 finestre con z-order, focus, transizioni animate (apertura, chiusura, minimizzazione, massimizzazione, ripristino) e move/resize da tastiera. `Shell::render` disegna su un back buffer RAM statico da 4 MiB (`with_backing`) e presenta il frame finito con `present_from` (copia per righe), quindi lo schermo non mostra mai frame a metà. Tutte le primitive per-pixel del framebuffer usano aritmetica intera/fixed-point (round rect con copertura 4x4 in 1/8 px, SDF 1/16 px, isqrt intera) perché sotto QEMU TCG il floating point è emulato in software. Statistiche reali misurate con RDTSC calibrato su due tick PIT consecutivi (`DESKTOP_WALLPAPER`, `DESKTOP_FRAME`, `DESKTOP_PROFILE`, `DESKTOP_STATS`); modalità «effetti ridotti» senza blur, ombre né animazioni; impostazioni solo in RAM. **Mouse**: `drivers/mouse-ps2` inizializza la porta ausiliaria i8042 (IRQ12, clock ausiliario, `0xF6`/`0xF4`); `kernel/src/input.rs` smista i byte dallo status bit 5 (AUX) tra tastiera e mouse e l'IRQ12 (vettore 44, IRQ2 slave smascherato) consegna movimento e pulsanti al desktop; `state::handle_mouse` sposta il cursore (clamp al framebuffer), gestisce click (focus, controlli delle finestre, dock, barra superiore, overlay, righe Settings, tab Monitor, righe Files, tile Dashboard) e trascinamento (barra del titolo per spostare, grip in basso a destra per ridimensionare); `panels::draw_cursor` disegna la freccia 12x18 dopo overlay e hint.
 
 ## Moduli
 
 | Componente | Ruolo | Test host |
 |---|---|---|
 | `drivers/serial-16550` (`gemini-serial`) | UART 16550 COM1 | 3 |
-| `drivers/framebuffer` (`gemini-framebuffer`) | framebuffer 32 bpp + `TextGrid` | 17 |
+| `drivers/framebuffer` (`gemini-framebuffer`) | framebuffer 32 bpp, primitive intere AA, ombre, glass, doppio buffering, `TextGrid` | 23 |
 | `drivers/keyboard-ps2` (`gemini-keyboard`) | i8042 + decoder scancode set 1 | 7 |
+| `drivers/mouse-ps2` (`gemini-mouse`) | porta ausiliaria i8042/IRQ12 + decoder pacchetti a 3 byte | 6 |
 | `drivers/pit-8253` (`gemini-pit`) | calcolo divisore PIT | 3 |
 | `drivers/ata-pio` (`gemini-ata`) | ATA PIO LBA28 primary master e parsing `IDENTIFY` | 6 |
 | `drivers/e1000` (`gemini-e1000`) | registri, descrittori e helper e1000 82540EM | 6 |
@@ -210,12 +217,12 @@ Formato di un inode (128 byte, little-endian): `used` (u8), `kind` (u8: 1 file, 
 | `crates/gemini-shell` | line editor, cronologia, parser comandi | 15 |
 | `crates/gemini-fs` (`gemini-fs`) | GemFS v1: superblocco, inode, bitmap, directory, permessi | 17 |
 | `crates/gemini-net` (`gemini-net`) | stack eth, arp, ipv4, icmp, udp, tcp, dhcp, dns, firewall | 14 |
-| `kernel` | boot, paging, heap, interrupt, timer, input, disco, fs, PCI, e1000, stack di rete, servizi, terminale, console | — (testato in QEMU) |
+| `kernel` | boot, paging, heap, interrupt, timer, input, RTC, disco, fs, PCI, e1000, stack di rete, servizi, terminale, console, desktop 0.7 | — (testato in QEMU) |
 
 ## Scelte e limiti attuali
 
-- **Una CPU sola**: niente SMP, niente scheduler. Il main loop usa `sti; hlt` e consuma la coda di input.
-- **Tutto in Ring 0**: non esistono processi, syscall o isolamento tra kernel e applicazioni. Il servizio AI sarà un servizio userspace separato solo dal milestone 0.6.
+- **Una CPU sola**: niente SMP. Il main loop usa `sti; hlt` e consuma la coda di input; lo scheduler 0.6-A1 è single-core e commuta sui frame IRQ0 con quantum di 20 ms.
+- **Ring 0 + Ring 3 (0.6-A1)**: il kernel e il terminale restano in Ring 0; due processi di test girano in Ring 3 con PML4 proprio, U/S, NX e syscall `int 0x80` validata. Non esistono ancora IPC, capability, socket per processi né servizio AI.
 - **Heap fisso**: 256 KiB, senza crescita. La memoria dei frame liberi oltre i 4 GiB non è indirizzabile dal PMM bitmap attuale.
 - **Tastiera PS/2 soltanto**: nessun driver USB HID, nessun layout diverso da US.
 - **Terminale limitato**: comandi built-in del kernel, nomi sensibili alle maiuscole, nessun quoting/pipe/redirezione, cronologia non persistente, riga di 69 caratteri senza a capo. Le righe di output del terminale sono limitate a 160 caratteri (troncate).
@@ -224,14 +231,14 @@ Formato di un inode (128 byte, little-endian): `used` (u8), `kind` (u8: 1 file, 
 - **Framebuffer 1280x800 in QEMU**: la console si adatta in righe/colonne alla geometria; altri formati sono gestiti dal driver ma non provati in QEMU.
 - **Panico non recuperabile**: il sistema si ferma.
 - **Rete in Ring 0 e limitata**: lo stack gira dentro il kernel, single-core, con polling; niente TLS, IPv6, frammentazione, rinnovo DHCP, firewall con stato o in uscita; un solo servizio HTTP in chiaro e un solo client TCP alla volta. Dettagli in [SECURITY.md](SECURITY.md).
-- **Nessuna AI, desktop**: non esistono codice o schermate finte.
+- **Desktop 0.7 in anteprima**: compositore a finestre gestito da tastiera (nessun mouse), impostazioni desktop solo in memoria, wallpaper e cache blur dimensionati a 1280x800 (fallback a gradiente per altre risoluzioni), font ASCII 8x8. **Nessuna AI reale**: l'app Assistant mostra solo fatti del servizio Ring 3 e una checklist; non esistono codice o schermate finte per i provider.
 
 ## Progetto per i prossimi milestone
 
 Le voci seguenti sono **pianificate, non implementate**:
 
-- **0.6 Assistente AI**: servizio userspace separato dal kernel, provider Ollama e Google Gemini, selettore provider, streaming, cronologia. Progettazione in [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md). Oggi mancano i prerequisiti: scheduler/processi/syscall/ELF loader, IPC, socket API per processi, TCP robusto, HTTP/1.1 streaming, JSON, TLS 1.3 con verifica certificati, CSPRNG, RTC e CA root store. **Nessun codice 0.6 è stato scritto.**
-- **0.7 Desktop**: interfaccia grafica moderna scura lime/viola con finestre, taskbar, terminale, file manager, impostazioni, monitor di sistema e AI Assistant; variante leggera per hardware limitato.
+- **0.6 Assistente AI**: servizio userspace separato dal kernel, provider Ollama e Google Gemini, selettore provider, streaming, cronologia. Progettazione in [AI_SERVICE_DESIGN.md](AI_SERVICE_DESIGN.md). Il 0.6-A1 ha introdotto scheduler/processi/syscall/ELF loader (verificati in QEMU); mancano IPC, socket API per processi, TCP robusto, HTTP/1.1 streaming, JSON, TLS 1.3 con verifica certificati, CSPRNG, RTC e CA root store.
+- **0.7 Desktop** — **anteprima implementata** (vedi [ROADMAP.md](ROADMAP.md) e `kernel/src/desktop/`): restano da verificare VirtualBox, hardware reale, UEFI stabile, mouse e persistenza delle impostazioni; l'AI reale resta in 0.6-B.
 - **0.8 ARMv6**: porting su Raspberry Pi 1 (ARM1176JZF-S), immagine microSD; vedi [RASPBERRY_PI_1.md](RASPBERRY_PI_1.md).
 - **0.9 Installer**: immagini per ISO, disco virtuale e microSD con checksum.
 - **1.0**: solo dopo tutti i test previsti.
