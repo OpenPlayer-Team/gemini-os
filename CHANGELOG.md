@@ -5,6 +5,9 @@ Tutte le modifiche rilevanti di GEMINI-OS sono registrate in questo file. Il for
 ## [Unreleased]
 
 ### Fixed
+- **Settings con finestra corta**: l'hit-test del mouse ora usa lo stesso offset di scroll del disegno (`settings_scroll_offset`) e cambia accento/opacità solo cliccando sugli swatch o sullo slider, non sull'intera riga.
+- **Launcher completo**: aggiunta la tile Terminal (6 app, 2 righe da 3) e navigazione da tastiera aggiornata a 6 elementi.
+- **Test di boot**: `build/http-root/index.html` ora è una copia di `web/index.html` (pagina completa GEMINI-OS con la riga di test entro i primi 600 byte), invece del payload di una riga.
 - **Ombre morbide senza gradini** (`drivers/framebuffer/src/lib.rs`, `Framebuffer::soft_shadow`): i pixel venivano saltati in base al rettangolo dell'ombra *traslato* anziché a quello del pannello, quindi la striscia sotto ogni pannello (dock, tooltip, finestre) restava non scurita e seguiva una banda scura a bordo duro (misurato: rosso 108 → 57 → 33 tra y=787 e y=796 sotto il dock). Ora il salto usa il rettangolo reale del pannello e l'intensità sfuma con la distanza dal bordo (108 → 30, 31, 33, 35, 37, 40, 42).
 - **Terminale raggiungibile dal desktop**: l'app `App::Terminal` esisteva ma la mappa tasti accettava solo `1..=5` e il dock aveva 6 voci fisse, quindi non si poteva aprire (nel test QEMU il tasto `6` non faceva nulla e la digitazione di `help` apriva il menu Power con la `p`). Ora `6` apre la finestra Terminal e il dock mostra la settima icona; `tests/desktop_qemu.py` la apre, esegue `help` e `uptime` e salva gli screenshot `31-terminal-window`, `32-terminal-help`, `33-terminal-uptime` (coordinate mouse del dock aggiornate: Settings 690, Files 590).
 - Test `tests/desktop_qemu.py`: aggiunti passi per la finestra Terminal (3 screenshot, ora 33 in totale).

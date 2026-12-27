@@ -144,7 +144,12 @@ mkdir -p "$(dirname "$LOG_A")" "$(dirname "$DISK")" "$ROOT/build/http-root"
 rm -f "$LOG_A" "$LOG_B"
 rm -f "$DISK"
 truncate -s 1048576 "$DISK"
-printf 'GEMINI-OS fetch test payload 0.5.0\n' > "$ROOT/build/http-root/index.html"
+if [ -f "$ROOT/web/index.html" ]; then
+    cp "$ROOT/web/index.html" "$ROOT/build/http-root/index.html"
+else
+    printf 'GEMINI-OS fetch test payload 0.5.0
+' > "$ROOT/build/http-root/index.html"
+fi
 python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$ROOT/build/http-root" >/dev/null 2>&1 &
 HTTP_PID=$!
 HTTP_READY=0

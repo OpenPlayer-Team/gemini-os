@@ -145,7 +145,7 @@ IP e TTL di `dns example.com` dipendono dal resolver del host. Senza NIC il boot
 Per provare `fetch` verso un server locale del host (visibile nel guest come `10.0.2.2`):
 
 ```bash
-mkdir -p build/http-root && printf 'GEMINI-OS fetch test payload 0.5.0' > build/http-root/index.html
+mkdir -p build/http-root && cp web/index.html build/http-root/index.html
 python3 -m http.server 8000 --bind 127.0.0.1 --directory build/http-root
 # nel terminale del guest:
 # fetch 10.0.2.2 8000 /index.html
@@ -201,7 +201,7 @@ Lo screenshot in `docs/images/terminal-0.5.0.png` è stato ottenuto dal test aut
 ./tests/boot_qemu.sh uefi     # UEFI (OVMF), -machine pc
 ```
 
-Il test crea da zero un disco raw di 1 MiB (`build/gemini-test-disk-bios.img` o `build/gemini-test-disk-uefi.img`; `GEMINI_DISK` per cambiare percorso), prepara `build/http-root/index.html` (`GEMINI-OS fetch test payload 0.5.0`), avvia un server HTTP locale `python3 -m http.server` su `127.0.0.1:<HTTP_PORT>` (porta libera in `20000..60000`, forzabile con `GEMINI_HTTP_PORT`) e avvia QEMU headless con `-serial file:`, il monitor telnet su `127.0.0.1` con porta casuale (`-monitor telnet:127.0.0.1:<porta>,server=on,wait=off`) e la rete utente `-netdev user,id=n0,hostfwd=tcp:127.0.0.1:<HOSTFWD_PORT>-:8080 -device e1000,netdev=n0,romfile=` (`HOSTFWD_PORT` libera in `20000..60000`, forzabile con `GEMINI_HOSTFWD_PORT`). Il server HTTP e QEMU vengono fermati alla fine (`cleanup_all`/`stop_http`).
+Il test crea da zero un disco raw di 1 MiB (`build/gemini-test-disk-bios.img` o `build/gemini-test-disk-uefi.img`; `GEMINI_DISK` per cambiare percorso), copia `web/index.html` in `build/http-root/index.html` (la pagina contiene la riga di test `GEMINI-OS fetch test payload 0.5.0`), avvia un server HTTP locale `python3 -m http.server` su `127.0.0.1:<HTTP_PORT>` (porta libera in `20000..60000`, forzabile con `GEMINI_HTTP_PORT`) e avvia QEMU headless con `-serial file:`, il monitor telnet su `127.0.0.1` con porta casuale (`-monitor telnet:127.0.0.1:<porta>,server=on,wait=off`) e la rete utente `-netdev user,id=n0,hostfwd=tcp:127.0.0.1:<HOSTFWD_PORT>-:8080 -device e1000,netdev=n0,romfile=` (`HOSTFWD_PORT` libera in `20000..60000`, forzabile con `GEMINI_HOSTFWD_PORT`). Il server HTTP e QEMU vengono fermati alla fine (`cleanup_all`/`stop_http`).
 
 **Boot A** (log `build/logs/qemu-boot.log` o `qemu-boot-uefi.log`, timeout default 60 s per `BOOT_OK`):
 

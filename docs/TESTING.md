@@ -75,7 +75,7 @@ Script: `tests/boot_qemu.sh` (BIOS) e `tests/boot_qemu.sh uefi`. Ogni esecuzione
 -netdev user,id=n0,hostfwd=tcp:127.0.0.1:<PORTA>-:8080 -device e1000,netdev=n0,romfile=
 ```
 
-con `<PORTA>` scelta libera in `20000..60000` (`pick_port`) e un server HTTP locale `python3 -m http.server` su `127.0.0.1:<HTTP_PORT>` che serve `build/http-root/index.html` (contenuto `GEMINI-OS fetch test payload 0.5.0`). `GEMINI_HOSTFWD_PORT` e `GEMINI_HTTP_PORT` forzano le porte.
+con `<PORTA>` scelta libera in `20000..60000` (`pick_port`) e un server HTTP locale `python3 -m http.server` su `127.0.0.1:<HTTP_PORT>` che serve `build/http-root/index.html` (copia di `web/index.html`, che contiene la riga di test `GEMINI-OS fetch test payload 0.5.0`). `GEMINI_HOSTFWD_PORT` e `GEMINI_HTTP_PORT` forzano le porte.
 
 ### Boot A (sequenza)
 
