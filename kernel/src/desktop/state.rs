@@ -1242,7 +1242,7 @@ impl Shell {
         let area = Wm::content_rect(win.rect);
         match app {
             App::Settings => {
-                let Some(click) = apps::settings_click(area, x, y) else {
+                let Some(click) = apps::settings_click(area, x, y, self.settings_sel) else {
                     return;
                 };
                 match click {

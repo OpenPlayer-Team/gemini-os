@@ -1205,18 +1205,7 @@ fn draw_settings(shell: &Shell, fb: &Framebuffer, area: Rect) {
     let max_y = area.bottom() as isize - 4;
 
     // Scroll the list so the selected row stays visible in short windows.
-    let mut selected_bottom = 0isize;
-    let mut total = 0isize;
-    for row in 0..SETTINGS_ROWS {
-        if SETTINGS_SECTIONS.iter().any(|(start, _)| *start == row) {
-            total += 22;
-        }
-        total += 46;
-        if row == shell.settings_sel {
-            selected_bottom = total;
-        }
-    }
-    let offset = (selected_bottom - (area.h as isize - 4)).max(0);
+    let offset = settings_scroll_offset(area, shell.settings_sel);
     let mut y = area.y as isize - offset;
 
     for row in 0..SETTINGS_ROWS {
@@ -1513,12 +1502,29 @@ pub enum SettingsClick {
     Row(usize),
 }
 
-/// Which Settings control is under `(x, y)`, using the same layout as
-/// [`draw_settings`].
-pub fn settings_click(area: Rect, x: i32, y: i32) -> Option<SettingsClick> {
+/// Vertical scroll applied to the Settings list so `selected` stays visible.
+fn settings_scroll_offset(area: Rect, selected: usize) -> isize {
+    let mut selected_bottom = 0isize;
+    let mut total = 0isize;
+    for row in 0..SETTINGS_ROWS {
+        if SETTINGS_SECTIONS.iter().any(|(start, _)| *start == row) {
+            total += 22;
+        }
+        total += 46;
+        if row == selected {
+            selected_bottom = total;
+        }
+    }
+    (selected_bottom - (area.h as isize - 4)).max(0)
+}
+
+/// Which Settings control is under `(x, y)`, using the same layout (including
+/// the scroll offset) as [`draw_settings`].
+pub fn settings_click(area: Rect, x: i32, y: i32, selected: usize) -> Option<SettingsClick> {
     let x0 = area.x as isize;
     let w = area.w;
-    let mut ry = area.y as isize;
+    let offset = settings_scroll_offset(area, selected);
+    let mut ry = area.y as isize - offset;
     let max_y = area.bottom() as isize - 4;
     for row in 0..SETTINGS_ROWS {
         if SETTINGS_SECTIONS.iter().any(|(start, _)| *start == row) {
@@ -1541,15 +1547,25 @@ pub fn settings_click(area: Rect, x: i32, y: i32) -> Option<SettingsClick> {
                 0 => {
                     let total = 4 * 18 + 3 * 8;
                     let sx = right_edge - total;
-                    let index = ((x as isize - sx) / 26).clamp(0, 3) as usize;
-                    SettingsClick::Accent(index)
+                    let px = x as isize;
+                    if px >= sx && px < sx + total {
+                        let index = ((px - sx) / 26).clamp(0, 3) as usize;
+                        SettingsClick::Accent(index)
+                    } else {
+                        SettingsClick::Row(row)
+                    }
                 }
                 1 => {
                     let slider_w = 150usize;
                     let sx = right_edge - 44 - slider_w as isize;
-                    let rel = (x as isize - sx).clamp(0, slider_w as isize) as u32;
-                    let glass = 50 + (rel * 40 + (slider_w as u32) / 2) / slider_w as u32;
-                    SettingsClick::Glass(glass as u8)
+                    let px = x as isize;
+                    if px >= sx && px < sx + slider_w as isize {
+                        let rel = (px - sx) as u32;
+                        let glass = 50 + (rel * 40 + (slider_w as u32) / 2) / slider_w as u32;
+                        SettingsClick::Glass(glass as u8)
+                    } else {
+                        SettingsClick::Row(row)
+                    }
                 }
                 _ => SettingsClick::Row(row),
             });
