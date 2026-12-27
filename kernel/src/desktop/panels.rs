@@ -435,12 +435,13 @@ pub fn draw_overlay(shell: &Shell, fb: &Framebuffer, _now: u64) {
             ui::section_label(fb, px + 22, py + 18, "APPLICATIONS", accent);
             ui::text_right(fb, px + w as isize - 22, py + 18, "SPACE toggles", DIM, 1);
 
-            let items: [(&str, &str, Icon, Color, &str); 5] = [
+            let items: [(&str, &str, Icon, Color, &str); 6] = [
                 ("Dashboard", "Workspace view", Icon::Home, LIME, "1"),
                 ("Files", "Browse GemFS", Icon::Folder, CYAN, "2"),
                 ("Monitor", "Live metrics", Icon::Monitor, VIOLET, "3"),
                 ("Settings", "Personalize", Icon::Sliders, AMBER, "4"),
                 ("Assistant", "AI status", Icon::Sparkle, VIOLET, "5"),
+                ("Terminal", "Command shell", Icon::Terminal, LIME, "6"),
             ];
             let pad = 22usize;
             let gap = 12usize;
@@ -1150,7 +1151,7 @@ pub fn overlay_panel(shell: &Shell, c: &Chrome) -> Option<Rect> {
     }
 }
 
-/// Launcher tile index (0..=4) under a screen point.
+/// Launcher tile index (0..=5) under a screen point.
 pub fn launcher_item_at(c: &Chrome, x: i32, y: i32) -> Option<usize> {
     let w = 600usize.min(c.w.saturating_sub(24));
     let h = 332usize.min(c.h.saturating_sub(24));
@@ -1174,7 +1175,7 @@ pub fn launcher_item_at(c: &Chrome, x: i32, y: i32) -> Option<usize> {
         return None;
     }
     let index = row * cols + col;
-    if index < 5 { Some(index) } else { None }
+    if index < 6 { Some(index) } else { None }
 }
 
 /// Quick settings row (0..=6) under a screen point. Row 6 is the

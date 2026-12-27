@@ -1732,7 +1732,7 @@ impl Shell {
         match self.overlay {
             Overlay::None => false,
             Overlay::Launcher { sel } => {
-                const ITEMS: usize = 5;
+                const ITEMS: usize = 6;
                 match event {
                     KeyEvent::Escape | KeyEvent::Char(' ') => self.close_overlay(),
                     KeyEvent::Left => {
