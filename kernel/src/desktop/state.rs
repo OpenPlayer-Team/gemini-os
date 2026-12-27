@@ -247,7 +247,6 @@ pub struct FilesState {
     pub entries: [FileEntry; MAX_FILE_ROWS],
     pub count: usize,
     pub selected: usize,
-    pub scroll: usize,
     pub status: FsStatus,
     pub confirm_delete: bool,
     pub rename: bool,
@@ -263,7 +262,6 @@ impl FilesState {
             entries: [EMPTY_ENTRY; MAX_FILE_ROWS],
             count: 0,
             selected: 0,
-            scroll: 0,
             status: FsStatus::NoDisk,
             confirm_delete: false,
             rename: false,
@@ -342,7 +340,6 @@ impl FilesState {
         }
         self.path = next;
         self.selected = 0;
-        self.scroll = 0;
         self.refresh();
     }
 
@@ -359,7 +356,6 @@ impl FilesState {
         let _ = next.write_str(parent);
         self.path = next;
         self.selected = 0;
-        self.scroll = 0;
         self.refresh();
     }
 

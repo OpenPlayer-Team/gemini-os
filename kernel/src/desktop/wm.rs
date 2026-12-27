@@ -855,7 +855,7 @@ pub fn draw_window(
                 x + r.w as isize - 92 - chip_w,
                 y + 12,
                 status,
-                if focused { color } else { DIM },
+                if focused { BG } else { DIM },
                 if focused { color } else { MUTED },
                 if focused { 30 } else { 16 },
             );

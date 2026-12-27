@@ -150,7 +150,7 @@ fn draw_home(shell: &Shell, fb: &Framebuffer, area: Rect) {
         x + w as isize - chip_w,
         y + 4,
         "SYSTEM ONLINE",
-        LIME,
+        BG,
         LIME,
         28,
     );
@@ -365,15 +365,7 @@ fn draw_files(shell: &Shell, fb: &Framebuffer, area: Rect) {
         FsStatus::IoError => ("ERROR", RED),
     };
     let tag_w = text_width(tag, 1) as isize + 18;
-    ui::chip(
-        fb,
-        x + w as isize - tag_w,
-        y + 6,
-        tag,
-        tag_color,
-        tag_color,
-        26,
-    );
+    ui::chip(fb, x + w as isize - tag_w, y + 6, tag, BG, tag_color, 26);
 
     let table_y = y + 44;
     let header_h = 24usize;
@@ -1399,7 +1391,7 @@ fn draw_assistant(_shell: &Shell, fb: &Framebuffer, area: Rect) {
         x + w as isize - 18 - chip_w,
         y + 16,
         "BACKEND INACTIVE",
-        AMBER,
+        BG,
         AMBER,
         28,
     );
@@ -1453,7 +1445,7 @@ fn draw_assistant(_shell: &Shell, fb: &Framebuffer, area: Rect) {
         ui::section_label(fb, x + 16, prov_y + 10, "PLANNED PROVIDERS", LIME);
         let mut px = x + 16;
         for (name, color) in [("GEMINI", VIOLET), ("OLLAMA", CYAN), ("AUTOMATIC", AMBER)] {
-            let cw = ui::chip(fb, px, prov_y + 28, name, color, color, 26) as isize;
+            let cw = ui::chip(fb, px, prov_y + 28, name, BG, color, 26) as isize;
             px += cw + 10;
         }
         fb.draw_text(

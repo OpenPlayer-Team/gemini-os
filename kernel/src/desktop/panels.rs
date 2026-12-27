@@ -152,7 +152,7 @@ pub fn draw_topbar(shell: &Shell, fb: &Framebuffer, _now: u64) {
             vend + 12,
             y + ((tb.h as isize - 20) / 2),
             mode,
-            if reduced { MUTED } else { VIOLET },
+            BG,
             if reduced { MUTED } else { VIOLET },
             26,
         );
@@ -221,15 +221,7 @@ pub fn draw_topbar(shell: &Shell, fb: &Framebuffer, _now: u64) {
         );
         let cw = text_width(label.as_str(), 1) + 18;
         if rx - cw as isize > name_x + 300 {
-            ui::chip(
-                fb,
-                rx - cw as isize,
-                py + 4,
-                label.as_str(),
-                accent,
-                accent,
-                26,
-            );
+            ui::chip(fb, rx - cw as isize, py + 4, label.as_str(), BG, accent, 26);
         }
     }
 }
@@ -859,7 +851,7 @@ pub fn draw_overlay(shell: &Shell, fb: &Framebuffer, _now: u64) {
                 px + 82,
                 py + 46,
                 "DESKTOP 0.7 - LIQUID GLASS",
-                accent,
+                BG,
                 accent,
                 28,
             );
